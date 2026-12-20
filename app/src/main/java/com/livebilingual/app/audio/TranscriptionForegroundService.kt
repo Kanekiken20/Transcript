@@ -25,19 +25,26 @@ import com.livebilingual.app.model.TranscriptSegment
 import com.livebilingual.app.overlay.FloatingCaptionOverlay
 import com.livebilingual.app.storage.SessionStorage
 import com.livebilingual.app.transcription.FailoverTranscriptionClient
+import com.livebilingual.app.transcription.WsParsers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class TranscriptionForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val captureMutex = Mutex()
     private lateinit var prefsStore: PreferencesStore
     private lateinit var sessionStorage: SessionStorage
     private lateinit var audioManager: AudioCaptureManager
@@ -64,12 +71,19 @@ class TranscriptionForegroundService : Service() {
             prefsStore.allocateNextSessionNumber()
         }
         audioManager = AudioCaptureManager(applicationContext)
-        overlay = FloatingCaptionOverlay(applicationContext) {
-            val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        overlay = FloatingCaptionOverlay(
+            context = applicationContext,
+            onTapExpand = {
+                val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                startActivity(openIntent)
+            },
+            onVisibilityChanged = { visible ->
+                TranscriptionRuntime.update { it.copy(floatingOverlayActive = visible) }
+                if (visible) syncOverlayLines()
             }
-            startActivity(openIntent)
-        }
+        )
         createNotificationChannel()
     }
 
@@ -160,123 +174,148 @@ class TranscriptionForegroundService : Service() {
         timerJob?.cancel()
         prefsWatchJob?.cancel()
 
-        currentAudioMode = mode
-        sessionStartedAtMs = System.currentTimeMillis()
-        activeSessionId = null
-        activeSessionLabel = null
-        segmentSeq = 0
-
-        prefsWatchJob = serviceScope.launch {
-            prefsStore.preferencesFlow.collect { prefs ->
-                currentCaptionAlpha = prefs.captionBgAlphaPercent
-                currentClickThroughLocked = prefs.clickThroughLocked
-                if (prefs.floatingCaptionsEnabled && !overlay.isShowing()) {
-                    overlay.show(currentCaptionAlpha, currentClickThroughLocked)
-                    syncOverlayLines()
-                } else if (!prefs.floatingCaptionsEnabled && overlay.isShowing()) {
-                    overlay.remove()
-                } else if (overlay.isShowing()) {
-                    overlay.updateAppearance(currentCaptionAlpha, currentClickThroughLocked)
-                }
-                TranscriptionRuntime.update {
-                    it.copy(
-                        floatingOverlayActive = overlay.isShowing(),
-                        clickThroughLocked = currentClickThroughLocked
-                    )
-                }
-                updateNotification()
-            }
-        }
-
-        timerJob = serviceScope.launch {
-            while (isActive) {
-                delay(500L)
-                TranscriptionRuntime.update {
-                    it.copy(elapsedMs = (System.currentTimeMillis() - sessionStartedAtMs).coerceAtLeast(0L))
-                }
-            }
-        }
-
         activeJob = serviceScope.launch {
-            val prefs = prefsStore.preferencesFlow.first()
-            val geminiKey = prefsStore.getGeminiApiKey()
-            val deepgramKey = prefsStore.getDeepgramApiKey()
+            captureMutex.withLock {
+                currentAudioMode = mode
+                sessionStartedAtMs = System.currentTimeMillis()
+                activeSessionId = null
+                activeSessionLabel = null
+                segmentSeq = 0
 
-            val client = FailoverTranscriptionClient(
-                preference = prefs.enginePreference,
-                geminiApiKey = geminiKey,
-                deepgramApiKey = deepgramKey
-            )
-
-            TranscriptionRuntime.resetForNewRun(mode, client.engineName)
-            if (prefs.floatingCaptionsEnabled) {
-                overlay.show(prefs.captionBgAlphaPercent, prefs.clickThroughLocked)
-                syncOverlayLines()
-            }
-
-            try {
-                val pcmFlow = audioManager.capturePcmStream(
-                    mode = mode,
-                    preferBuiltInMic = prefs.preferBuiltInMic,
-                    mediaProjection = mediaProjection,
-                    onAudioLevel = { level ->
-                        TranscriptionRuntime.update { it.copy(audioLevel = level) }
-                    },
-                    onWarning = { msg ->
-                        TranscriptionRuntime.update { it.copy(warningBanner = msg) }
+                prefsWatchJob = serviceScope.launch {
+                    prefsStore.preferencesFlow.collect { prefs ->
+                        currentCaptionAlpha = prefs.captionBgAlphaPercent
+                        currentClickThroughLocked = prefs.clickThroughLocked
+                        if (prefs.floatingCaptionsEnabled && !overlay.isShowing()) {
+                            overlay.show(currentCaptionAlpha, currentClickThroughLocked)
+                            syncOverlayLines()
+                        } else if (!prefs.floatingCaptionsEnabled && overlay.isShowing()) {
+                            overlay.remove()
+                        } else if (overlay.isShowing()) {
+                            overlay.updateAppearance(currentCaptionAlpha, currentClickThroughLocked)
+                        }
+                        TranscriptionRuntime.update {
+                            it.copy(
+                                floatingOverlayActive = overlay.isShowing(),
+                                clickThroughLocked = currentClickThroughLocked
+                            )
+                        }
+                        updateNotification()
                     }
+                }
+
+                timerJob = serviceScope.launch {
+                    while (isActive) {
+                        delay(500L)
+                        TranscriptionRuntime.update {
+                            it.copy(elapsedMs = (System.currentTimeMillis() - sessionStartedAtMs).coerceAtLeast(0L))
+                        }
+                    }
+                }
+
+                val prefs = prefsStore.preferencesFlow.first()
+                val geminiKey = prefsStore.getGeminiApiKey()
+                val deepgramKey = prefsStore.getDeepgramApiKey()
+
+                val client = FailoverTranscriptionClient(
+                    preference = prefs.enginePreference,
+                    geminiApiKey = geminiKey,
+                    deepgramApiKey = deepgramKey
                 )
 
-                client.stream(pcmFlow).collect { event ->
-                    when (event) {
-                        is TranscriptEvent.Status -> {
-                            TranscriptionRuntime.update {
-                                it.copy(
-                                    connectionState = event.state,
-                                    statusMessage = event.message,
-                                    activeEngineLabel = event.activeEngine ?: it.activeEngineLabel
-                                )
+                TranscriptionRuntime.resetForNewRun(mode, client.engineName)
+                if (prefs.floatingCaptionsEnabled) {
+                    overlay.show(prefs.captionBgAlphaPercent, prefs.clickThroughLocked)
+                    syncOverlayLines()
+                }
+
+                try {
+                    val pcmFlow = audioManager.capturePcmStream(
+                        mode = mode,
+                        preferBuiltInMic = prefs.preferBuiltInMic,
+                        mediaProjection = mediaProjection,
+                        onAudioLevel = { level ->
+                            TranscriptionRuntime.update { it.copy(audioLevel = level) }
+                        },
+                        onWarning = { msg ->
+                            TranscriptionRuntime.update { it.copy(warningBanner = msg) }
+                        }
+                    )
+
+                    client.stream(pcmFlow).collect { event ->
+                        when (event) {
+                            is TranscriptEvent.Status -> {
+                                TranscriptionRuntime.update {
+                                    it.copy(
+                                        connectionState = event.state,
+                                        statusMessage = event.message,
+                                        activeEngineLabel = event.activeEngine ?: it.activeEngineLabel
+                                    )
+                                }
+                                updateNotification()
                             }
-                            updateNotification()
-                        }
 
-                        is TranscriptEvent.Partial -> {
-                            TranscriptionRuntime.update { it.copy(interimText = event.text) }
-                            syncOverlayLines()
-                        }
-
-                        is TranscriptEvent.Final -> {
-                            commitFinalLine(event.text)
-                            syncOverlayLines()
-                        }
-
-                        is TranscriptEvent.Error -> {
-                            TranscriptionRuntime.update {
-                                it.copy(
-                                    connectionState = ConnectionState.ERROR,
-                                    statusMessage = event.message
-                                )
+                            is TranscriptEvent.Partial -> {
+                                val previousInterim = TranscriptionRuntime.state.value.interimText
+                                if (WsParsers.shouldFlushInterimBeforePartial(previousInterim, event.text)) {
+                                    commitFinalLine(previousInterim)
+                                }
+                                TranscriptionRuntime.update { it.copy(interimText = event.text) }
+                                syncOverlayLines()
                             }
-                            TranscriptionRuntime.postMessage(event.message)
+
+                            is TranscriptEvent.FlushInterim -> {
+                                val pending = BidiHelper.normalizeTranscriptText(
+                                    TranscriptionRuntime.state.value.interimText
+                                )
+                                if (pending.isNotEmpty()) {
+                                    commitFinalLine(pending)
+                                    syncOverlayLines()
+                                }
+                            }
+
+                            is TranscriptEvent.Final -> {
+                                commitFinalLine(event.text)
+                                syncOverlayLines()
+                            }
+
+                            is TranscriptEvent.Error -> {
+                                TranscriptionRuntime.update {
+                                    it.copy(
+                                        connectionState = ConnectionState.ERROR,
+                                        statusMessage = event.message
+                                    )
+                                }
+                                TranscriptionRuntime.postMessage(event.message)
+                            }
                         }
                     }
-                }
-            } catch (t: Throwable) {
-                val msg = t.message ?: "Live capture interrupted."
-                TranscriptionRuntime.update {
-                    it.copy(
-                        connectionState = ConnectionState.ERROR,
-                        statusMessage = msg
-                    )
-                }
-                TranscriptionRuntime.postMessage(msg)
-            } finally {
-                val lingering = BidiHelper.normalizeTranscriptText(TranscriptionRuntime.state.value.interimText)
-                if (lingering.isNotEmpty()) {
-                    commitFinalLine(lingering)
-                }
-                activeSessionId?.let { id ->
-                    sessionStorage.updateDuration(id, System.currentTimeMillis() - sessionStartedAtMs)
+                } catch (t: Throwable) {
+                    val msg = t.message ?: "Live capture interrupted."
+                    TranscriptionRuntime.update {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            statusMessage = msg
+                        )
+                    }
+                    TranscriptionRuntime.postMessage(msg)
+                } finally {
+                    withContext(NonCancellable) {
+                        timerJob?.cancelAndJoin()
+                        prefsWatchJob?.cancelAndJoin()
+                        val lingering = BidiHelper.normalizeTranscriptText(
+                            TranscriptionRuntime.state.value.interimText
+                        )
+                        if (lingering.isNotEmpty()) {
+                            commitFinalLine(lingering)
+                        }
+                        activeSessionId?.let { id ->
+                            withContext(Dispatchers.IO) {
+                                sessionStorage.updateDuration(id, System.currentTimeMillis() - sessionStartedAtMs)
+                            }
+                        }
+                        updateNotification()
+                    }
                 }
             }
         }
@@ -299,17 +338,21 @@ class TranscriptionForegroundService : Service() {
         )
 
         val currentId = activeSessionId
-        val label = if (currentId == null) {
-            val meta = sessionStorage.createSessionWithFirstSegment(
-                startedAtMs = sessionStartedAtMs,
-                audioMode = currentAudioMode,
-                firstSegment = segment
-            )
-            activeSessionId = meta.id
-            activeSessionLabel = meta.label
-            meta.label
-        } else {
-            sessionStorage.appendSegment(currentId, segment, offsetMs)?.label ?: activeSessionLabel ?: "Session"
+        val label = withContext(Dispatchers.IO) {
+            if (currentId == null) {
+                val meta = sessionStorage.createSessionWithFirstSegment(
+                    startedAtMs = sessionStartedAtMs,
+                    audioMode = currentAudioMode,
+                    firstSegment = segment
+                )
+                activeSessionId = meta.id
+                activeSessionLabel = meta.label
+                meta.label
+            } else {
+                sessionStorage.appendSegment(currentId, segment, offsetMs)?.label
+                    ?: activeSessionLabel
+                    ?: "Session"
+            }
         }
 
         TranscriptionRuntime.appendSegment(segment, label)
@@ -327,23 +370,27 @@ class TranscriptionForegroundService : Service() {
     }
 
     private fun stopTranscriptionAndSelf() {
-        activeJob?.cancel()
+        val captureJob = activeJob
+        captureJob?.cancel()
         timerJob?.cancel()
         prefsWatchJob?.cancel()
         overlay.remove()
         releaseMediaProjection()
-        TranscriptionRuntime.update {
-            it.copy(
-                connectionState = ConnectionState.IDLE,
-                statusMessage = "Ready",
-                audioLevel = 0f,
-                interimText = "",
-                warningBanner = null,
-                floatingOverlayActive = false
-            )
+        serviceScope.launch(Dispatchers.Main) {
+            captureJob?.join()
+            TranscriptionRuntime.update {
+                it.copy(
+                    connectionState = ConnectionState.IDLE,
+                    statusMessage = "Ready",
+                    audioLevel = 0f,
+                    interimText = "",
+                    warningBanner = null,
+                    floatingOverlayActive = false
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     private fun releaseMediaProjection() {

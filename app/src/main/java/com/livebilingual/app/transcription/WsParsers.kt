@@ -8,6 +8,7 @@ sealed interface GeminiServerFrame {
     data object SetupComplete : GeminiServerFrame
     data class Interim(val text: String) : GeminiServerFrame
     data class Final(val text: String) : GeminiServerFrame
+    data object TurnBoundary : GeminiServerFrame
     data class GoAway(val timeLeft: String) : GeminiServerFrame
     data class SessionResumption(val newHandle: String, val resumable: Boolean) : GeminiServerFrame
     data object Ignored : GeminiServerFrame
@@ -79,6 +80,10 @@ object WsParsers {
             if (finalTxt.isNotEmpty()) {
                 events.add(GeminiServerFrame.Final(finalTxt))
             }
+
+            if (content.optBoolean("turnComplete", false) || content.optBoolean("interrupted", false)) {
+                events.add(GeminiServerFrame.TurnBoundary)
+            }
         }
 
         return events
@@ -118,6 +123,44 @@ object WsParsers {
         if (trimmed.isEmpty()) return false
         val last = trimmed.last()
         return last == '.' || last == '?' || last == '!' || last == '؟' || last == '۔'
+    }
+
+    /**
+     * Protects accumulated live interim speech from being silently wiped if the streaming model
+     * resets its hypothesis (e.g., after singing, humming, noise, or mid-utterance language switch).
+     */
+    fun shouldFlushInterimBeforePartial(previousInterim: String, nextPartial: String): Boolean {
+        val prev = BidiHelper.normalizeTranscriptText(previousInterim)
+        val next = BidiHelper.normalizeTranscriptText(nextPartial)
+        if (prev.length < 16 || next.isEmpty()) return false
+        if (next.startsWith(prev, ignoreCase = true) || prev.startsWith(next, ignoreCase = true)) {
+            return false
+        }
+        val commonPrefixLength = prev.zip(next).takeWhile { (a, b) ->
+            a.equals(b, ignoreCase = true)
+        }.size
+        if (commonPrefixLength >= next.length * 0.65f) return false
+        return next.length < (prev.length * 0.65f)
+    }
+
+    /**
+     * Ensures the 3-line native floating caption TextView always displays the most recent words
+     * (Android ignores TruncateAt.START on multi-line TextViews).
+     */
+    fun tailOverlayLines(lines: List<String>, maxChars: Int = 180): String {
+        val cleaned = lines.map { BidiHelper.normalizeTranscriptText(it) }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) return ""
+        val recent = cleaned.takeLast(3).map { line ->
+            if (line.length <= maxChars) {
+                line
+            } else {
+                val tail = line.takeLast(maxChars)
+                val firstSpace = tail.indexOf(' ')
+                val trimmed = if (firstSpace in 1..24) tail.substring(firstSpace + 1) else tail
+                "…$trimmed"
+            }
+        }
+        return recent.joinToString("\n")
     }
 }
 

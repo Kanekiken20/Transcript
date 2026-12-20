@@ -82,11 +82,16 @@ class AudioCaptureManager(private val context: Context) {
         }
 
         val callbackExecutor = Executors.newSingleThreadExecutor()
+        var micSilencedWarningRaised = false
         val recordingCallback = object : AudioManager.AudioRecordingCallback() {
             override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
                 val mine = configs.firstOrNull { it.clientAudioSessionId == record.audioSessionId }
                 if (mine != null && mine.isClientSilenced) {
+                    micSilencedWarningRaised = true
                     onWarning("Microphone is silenced by another app or call.")
+                } else if (micSilencedWarningRaised) {
+                    micSilencedWarningRaised = false
+                    onWarning(null)
                 }
             }
         }

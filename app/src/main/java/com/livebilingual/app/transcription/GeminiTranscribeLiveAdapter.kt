@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class GeminiTranscribeLiveAdapter(
     private val apiKey: String,
+    private val hasBackupEngine: Boolean = false,
     private val client: OkHttpClient = defaultHttpClient()
 ) : LiveTranscriptionClient {
 
@@ -127,6 +128,10 @@ class GeminiTranscribeLiveAdapter(
                                     }
                                 }
 
+                                is GeminiServerFrame.TurnBoundary -> {
+                                    trySend(TranscriptEvent.FlushInterim)
+                                }
+
                                 is GeminiServerFrame.SessionResumption -> {
                                     if (frame.resumable) {
                                         resumptionHandle.set(frame.newHandle)
@@ -136,6 +141,7 @@ class GeminiTranscribeLiveAdapter(
                                 is GeminiServerFrame.GoAway -> {
                                     plannedRotation.set(true)
                                     pendingReplay.set(false)
+                                    trySend(TranscriptEvent.FlushInterim)
                                     trySend(
                                         TranscriptEvent.Status(
                                             state = ConnectionState.RECONNECTING,
@@ -157,7 +163,13 @@ class GeminiTranscribeLiveAdapter(
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         setupReady.set(false)
-                        if (useHandle != null && code != 1000) {
+                        trySend(TranscriptEvent.FlushInterim)
+                        if (code == 1007 || code == 1008 || code == 1009) {
+                            // Server closed due to non-speech/singing/policy/payload frame:
+                            // do NOT replay the same audio buffer or stale resumption handle.
+                            resumptionHandle.set(null)
+                            ringBuffer.clear()
+                        } else if (useHandle != null && code != 1000) {
                             resumptionHandle.set(null)
                         }
                         socketClosed.complete(code)
@@ -165,27 +177,49 @@ class GeminiTranscribeLiveAdapter(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         setupReady.set(false)
+                        trySend(TranscriptEvent.FlushInterim)
                         val httpCode = response?.code ?: 0
                         val safeMsg = SecretScrubber.scrub(t.message ?: "Gemini WebSocket error")
                         if (useHandle != null) {
                             resumptionHandle.set(null)
                         }
                         consecutiveErrors++
-                        val isAuthOrQuota = httpCode == 401 || httpCode == 403 || httpCode == 429
-                        if (isAuthOrQuota || consecutiveErrors >= 3) {
+                        val isAuthError = httpCode == 401 || httpCode == 403
+                        val isRateLimited = httpCode == 429
+                        if (isAuthError) {
                             trySend(
                                 TranscriptEvent.Error(
-                                    message = when (httpCode) {
-                                        429 -> "Gemini rate limit reached (429)."
-                                        401, 403 -> "Gemini API key was rejected ($httpCode)."
-                                        else -> safeMsg
+                                    message = "Gemini API key was rejected ($httpCode).",
+                                    shouldFailover = hasBackupEngine
+                                )
+                            )
+                            socketClosed.complete(4401)
+                        } else if (hasBackupEngine && (isRateLimited || consecutiveErrors >= 3)) {
+                            trySend(
+                                TranscriptEvent.Error(
+                                    message = if (isRateLimited) {
+                                        "Gemini rate limit reached (429)."
+                                    } else {
+                                        safeMsg
                                     },
                                     shouldFailover = true
                                 )
                             )
                             socketClosed.complete(4429)
                         } else {
-                            socketClosed.complete(1006)
+                            // Keep the user's session alive with automatic recovery instead of terminating
+                            trySend(
+                                TranscriptEvent.Status(
+                                    state = ConnectionState.RECONNECTING,
+                                    message = if (isRateLimited) {
+                                        "Rate limit hit — retrying shortly…"
+                                    } else {
+                                        "Reconnecting live stream…"
+                                    },
+                                    activeEngine = engineName
+                                )
+                            )
+                            socketClosed.complete(if (isRateLimited) 44290 else 1006)
                         }
                     }
                 })
@@ -195,19 +229,33 @@ class GeminiTranscribeLiveAdapter(
                 activeSocket.compareAndSet(ws, null)
                 setupReady.set(false)
 
-                if (stoppedByCollector || !isActive || closeCode == 4429) {
+                if (stoppedByCollector || !isActive || closeCode == 4401 || closeCode == 4429) {
                     break
                 }
 
                 if (plannedRotation.getAndSet(false)) {
                     pendingReplay.set(false)
                     delay(150L)
+                } else if (closeCode == 1007 || closeCode == 1008 || closeCode == 1009) {
+                    // Clean recovery after singing/noise/policy reset without replaying the offending audio
+                    pendingReplay.set(false)
+                    resumptionHandle.set(null)
+                    ringBuffer.clear()
+                    trySend(
+                        TranscriptEvent.Status(
+                            state = ConnectionState.RECONNECTING,
+                            message = "Continuing session…",
+                            activeEngine = engineName
+                        )
+                    )
+                    delay(350L)
                 } else {
-                    pendingReplay.set(true)
-                    if (closeCode == 1008) {
-                        resumptionHandle.set(null)
+                    pendingReplay.set(closeCode != 44290)
+                    val backoffMs = if (closeCode == 44290) {
+                        minOf(10_000L, 2_000L * consecutiveErrors.coerceAtLeast(1))
+                    } else {
+                        minOf(5_000L, 400L * consecutiveErrors.coerceAtLeast(1))
                     }
-                    val backoffMs = minOf(4_000L, 400L * consecutiveErrors.coerceAtLeast(1))
                     delay(backoffMs)
                 }
             }

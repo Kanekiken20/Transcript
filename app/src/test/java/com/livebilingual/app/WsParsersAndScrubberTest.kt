@@ -89,4 +89,40 @@ class WsParsersAndScrubberTest {
         assertTrue(scrubbed.contains("Authorization: Token <REDACTED>"))
         assertTrue(scrubbed.contains("x-goog-api-key: <REDACTED>"))
     }
+
+    @Test
+    fun parsesTurnBoundaryAndProtectsLongInterimSpeechFromResetWipe() {
+        val turnEnd = WsParsers.parseGeminiFrame("""{"serverContent":{"turnComplete":true}}""")
+        assertTrue(turnEnd.contains(GeminiServerFrame.TurnBoundary))
+
+        val interrupted = WsParsers.parseGeminiFrame("""{"serverContent":{"interrupted":true}}""")
+        assertTrue(interrupted.contains(GeminiServerFrame.TurnBoundary))
+
+        val longSpeech = "We have been talking for two minutes straight about the architecture and deployment plan"
+        // Normal continuation should NOT prematurely flush
+        assertFalse(
+            WsParsers.shouldFlushInterimBeforePartial(
+                longSpeech,
+                "$longSpeech for the release"
+            )
+        )
+        // Sudden short unrelated hypothesis after singing/mumbling MUST flush previous speech first
+        assertTrue(WsParsers.shouldFlushInterimBeforePartial(longSpeech, "la la"))
+
+        assertTrue(
+            WsParsers.shouldFlushInterimBeforePartial(
+                "We have been talking for two minutes straight",
+                "We need"
+            )
+        )
+    }
+
+    @Test
+    fun tailsLongFloatingOverlayLinesSoNewestWordsStayVisible() {
+        val longLine = "word ".repeat(60).trim()
+        val tailed = WsParsers.tailOverlayLines(listOf("First line", longLine), maxChars = 60)
+        assertTrue(tailed.contains("First line"))
+        assertTrue(tailed.contains("…"))
+        assertTrue(tailed.endsWith("word"))
+    }
 }

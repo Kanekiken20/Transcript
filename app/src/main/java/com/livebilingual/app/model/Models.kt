@@ -35,6 +35,7 @@ data class TranscriptSegment(
 sealed interface TranscriptEvent {
     data class Partial(val text: String) : TranscriptEvent
     data class Final(val text: String) : TranscriptEvent
+    data object FlushInterim : TranscriptEvent
     data class Status(
         val state: ConnectionState,
         val message: String,

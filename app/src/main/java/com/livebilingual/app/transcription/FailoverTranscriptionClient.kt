@@ -38,7 +38,10 @@ class FailoverTranscriptionClient(
         }
 
         var triggerFailover = false
-        val primaryAdapter = GeminiTranscribeLiveAdapter(geminiApiKey!!)
+        val primaryAdapter = GeminiTranscribeLiveAdapter(
+            apiKey = geminiApiKey!!,
+            hasBackupEngine = !deepgramApiKey.isNullOrBlank()
+        )
         val job = launch {
             primaryAdapter.stream(pcm16kMonoChunks)
                 .takeWhile { event ->

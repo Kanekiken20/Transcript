@@ -19,11 +19,13 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.livebilingual.app.core.BidiHelper
+import com.livebilingual.app.transcription.WsParsers
 import kotlin.math.abs
 
 class FloatingCaptionOverlay(
     private val context: Context,
-    private val onTapExpand: () -> Unit
+    private val onTapExpand: () -> Unit,
+    private val onVisibilityChanged: (Boolean) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -141,8 +143,11 @@ class FloatingCaptionOverlay(
                         val dx = event.rawX - touchStartX
                         val dy = event.rawY - touchStartY
                         if (abs(dx) > slopPx || abs(dy) > slopPx) moved = true
-                        params.x = startX + dx.toInt()
-                        params.y = (startY + dy.toInt()).coerceAtLeast((24 * density).toInt())
+                        val maxOffsetX = ((screenWidth - boxWidth) / 2).coerceAtLeast((24 * density).toInt())
+                        val maxOffsetY = (context.resources.displayMetrics.heightPixels - (120 * density).toInt())
+                            .coerceAtLeast((80 * density).toInt())
+                        params.x = (startX + dx.toInt()).coerceIn(-maxOffsetX, maxOffsetX)
+                        params.y = (startY + dy.toInt()).coerceIn((24 * density).toInt(), maxOffsetY)
                         runCatching { windowManager.updateViewLayout(container, params) }
                         true
                     }
@@ -161,6 +166,7 @@ class FloatingCaptionOverlay(
                 headerLabel = titleTv
                 captionView = bodyTv
                 layoutParams = params
+                onVisibilityChanged(true)
             }
         }
     }
@@ -168,20 +174,22 @@ class FloatingCaptionOverlay(
     fun updateCaptionLines(lines: List<String>) {
         mainHandler.post {
             val tv = captionView ?: return@post
-            if (lines.isEmpty()) {
+            val tailed = WsParsers.tailOverlayLines(lines, maxChars = 160)
+            if (tailed.isEmpty()) {
                 tv.textDirection = View.TEXT_DIRECTION_LTR
                 tv.text = "Listening for English or Egyptian Arabic speech…"
                 return@post
             }
-            val joined = lines.takeLast(3).joinToString("\n") { line ->
+            val splitLines = tailed.split("\n")
+            val formatted = splitLines.joinToString("\n") { line ->
                 BidiHelper.formatForAndroidTextView(line).toString()
             }
-            tv.textDirection = if (BidiHelper.isFirstStrongRtl(lines.last())) {
+            tv.textDirection = if (BidiHelper.isFirstStrongRtl(splitLines.last())) {
                 View.TEXT_DIRECTION_RTL
             } else {
                 View.TEXT_DIRECTION_FIRST_STRONG
             }
-            tv.text = joined
+            tv.text = formatted
         }
     }
 
@@ -218,6 +226,7 @@ class FloatingCaptionOverlay(
             headerLabel = null
             captionView = null
             layoutParams = null
+            onVisibilityChanged(false)
         }
     }
 

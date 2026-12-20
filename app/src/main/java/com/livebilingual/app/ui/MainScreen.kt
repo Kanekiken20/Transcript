@@ -77,9 +77,13 @@ fun MainScreen(
     val listState = rememberLazyListState()
     val itemCount = runtime.segments.size + if (runtime.interimText.isNotBlank()) 1 else 0
 
-    LaunchedEffect(itemCount) {
+    LaunchedEffect(itemCount, runtime.interimText.length / 28) {
         if (itemCount > 0) {
-            listState.scrollToItem(itemCount - 1)
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = itemCount <= 2 || lastVisible >= (itemCount - 3)
+            if (nearBottom) {
+                listState.scrollToItem(itemCount - 1)
+            }
         }
     }
 
