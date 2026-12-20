@@ -18,6 +18,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -83,6 +84,14 @@ class GeminiTranscribeLiveAdapter(
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        handleServerMessage(webSocket, text)
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        handleServerMessage(webSocket, bytes.utf8())
+                    }
+
+                    private fun handleServerMessage(webSocket: WebSocket, text: String) {
                         val frames = WsParsers.parseGeminiFrame(text)
                         for (frame in frames) {
                             when (frame) {

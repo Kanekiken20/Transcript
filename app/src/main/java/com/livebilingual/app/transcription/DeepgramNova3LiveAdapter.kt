@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -111,6 +112,14 @@ class DeepgramNova3LiveAdapter(
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        handleServerMessage(text)
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        handleServerMessage(bytes.utf8())
+                    }
+
+                    private fun handleServerMessage(text: String) {
                         val parsed = WsParsers.parseDeepgramFrame(text) ?: return
                         val (partial, finalized) = accumulator.onFrame(parsed)
                         if (finalized != null) {
