@@ -1,0 +1,230 @@
+package com.livebilingual.app.transcription
+
+import android.util.Base64
+import com.livebilingual.app.core.PcmRingBuffer
+import com.livebilingual.app.core.SecretScrubber
+import com.livebilingual.app.model.ConnectionState
+import com.livebilingual.app.model.TranscriptEvent
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+class GeminiTranscribeLiveAdapter(
+    private val apiKey: String,
+    private val client: OkHttpClient = defaultHttpClient()
+) : LiveTranscriptionClient {
+
+    override val engineName: String = "Gemini Live"
+
+    private val ringBuffer = PcmRingBuffer(PcmRingBuffer.DEFAULT_CAPACITY_BYTES)
+
+    override fun stream(pcm16kMonoChunks: Flow<ByteArray>): Flow<TranscriptEvent> = channelFlow {
+        val activeSocket = AtomicReference<WebSocket?>(null)
+        val setupReady = AtomicBoolean(false)
+        val plannedRotation = AtomicBoolean(false)
+        val pendingReplay = AtomicBoolean(false)
+        val resumptionHandle = AtomicReference<String?>(null)
+
+        var lastFinalText: String? = null
+        var lastFinalAtMs = 0L
+        var consecutiveErrors = 0
+        var stoppedByCollector = false
+
+        val audioJob = launch(Dispatchers.IO) {
+            pcm16kMonoChunks.collect { chunk ->
+                if (chunk.isEmpty()) return@collect
+                ringBuffer.push(chunk)
+                val ws = activeSocket.get()
+                if (ws != null && setupReady.get()) {
+                    sendAudioFrame(ws, chunk)
+                }
+            }
+            stoppedByCollector = true
+            activeSocket.getAndSet(null)?.close(1000, "Capture ended")
+        }
+
+        val socketLoopJob = launch(Dispatchers.IO) {
+            var attempt = 0
+            while (isActive && !stoppedByCollector) {
+                attempt++
+                val isReconnect = attempt > 1
+                trySend(
+                    TranscriptEvent.Status(
+                        state = if (isReconnect) ConnectionState.RECONNECTING else ConnectionState.CONNECTING,
+                        message = if (isReconnect) "Reconnecting Gemini Live…" else "Connecting Gemini Live…",
+                        activeEngine = engineName
+                    )
+                )
+
+                val socketClosed = CompletableDeferred<Int>()
+                val useHandle = resumptionHandle.get()
+                setupReady.set(false)
+
+                val url =
+                    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+                val request = Request.Builder().url(url).build()
+
+                val ws = client.newWebSocket(request, object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send(WsParsers.buildGeminiSetupJson(useHandle))
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val frames = WsParsers.parseGeminiFrame(text)
+                        for (frame in frames) {
+                            when (frame) {
+                                GeminiServerFrame.SetupComplete -> {
+                                    consecutiveErrors = 0
+                                    setupReady.set(true)
+                                    trySend(
+                                        TranscriptEvent.Status(
+                                            state = ConnectionState.LISTENING,
+                                            message = "Listening",
+                                            activeEngine = engineName
+                                        )
+                                    )
+                                    if (pendingReplay.getAndSet(false)) {
+                                        val replayChunks = ringBuffer.drainChunks(PcmRingBuffer.CHUNK_100MS_BYTES)
+                                        for (chunk in replayChunks) {
+                                            sendAudioFrame(webSocket, chunk)
+                                        }
+                                    }
+                                }
+
+                                is GeminiServerFrame.Interim -> {
+                                    trySend(TranscriptEvent.Partial(frame.text))
+                                }
+
+                                is GeminiServerFrame.Final -> {
+                                    val now = System.currentTimeMillis()
+                                    if (WsParsers.shouldAcceptFinal(frame.text, lastFinalText, now - lastFinalAtMs)) {
+                                        lastFinalText = frame.text
+                                        lastFinalAtMs = now
+                                        ringBuffer.clear()
+                                        trySend(TranscriptEvent.Final(frame.text))
+                                    }
+                                }
+
+                                is GeminiServerFrame.SessionResumption -> {
+                                    if (frame.resumable) {
+                                        resumptionHandle.set(frame.newHandle)
+                                    }
+                                }
+
+                                is GeminiServerFrame.GoAway -> {
+                                    plannedRotation.set(true)
+                                    pendingReplay.set(false)
+                                    trySend(
+                                        TranscriptEvent.Status(
+                                            state = ConnectionState.RECONNECTING,
+                                            message = "Refreshing live stream cleanly…",
+                                            activeEngine = engineName
+                                        )
+                                    )
+                                    webSocket.close(1000, "Rotating on goAway")
+                                }
+
+                                GeminiServerFrame.Ignored -> Unit
+                            }
+                        }
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        setupReady.set(false)
+                        if (useHandle != null && code != 1000) {
+                            resumptionHandle.set(null)
+                        }
+                        socketClosed.complete(code)
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        setupReady.set(false)
+                        val httpCode = response?.code ?: 0
+                        val safeMsg = SecretScrubber.scrub(t.message ?: "Gemini WebSocket error")
+                        if (useHandle != null) {
+                            resumptionHandle.set(null)
+                        }
+                        consecutiveErrors++
+                        val isAuthOrQuota = httpCode == 401 || httpCode == 403 || httpCode == 429
+                        if (isAuthOrQuota || consecutiveErrors >= 3) {
+                            trySend(
+                                TranscriptEvent.Error(
+                                    message = when (httpCode) {
+                                        429 -> "Gemini rate limit reached (429)."
+                                        401, 403 -> "Gemini API key was rejected ($httpCode)."
+                                        else -> safeMsg
+                                    },
+                                    shouldFailover = true
+                                )
+                            )
+                            socketClosed.complete(4429)
+                        } else {
+                            socketClosed.complete(1006)
+                        }
+                    }
+                })
+
+                activeSocket.set(ws)
+                val closeCode = socketClosed.await()
+                activeSocket.compareAndSet(ws, null)
+                setupReady.set(false)
+
+                if (stoppedByCollector || !isActive || closeCode == 4429) {
+                    break
+                }
+
+                if (plannedRotation.getAndSet(false)) {
+                    pendingReplay.set(false)
+                    delay(150L)
+                } else {
+                    pendingReplay.set(true)
+                    if (closeCode == 1008) {
+                        resumptionHandle.set(null)
+                    }
+                    val backoffMs = minOf(4_000L, 400L * consecutiveErrors.coerceAtLeast(1))
+                    delay(backoffMs)
+                }
+            }
+        }
+
+        awaitClose {
+            stoppedByCollector = true
+            audioJob.cancel()
+            socketLoopJob.cancel()
+            activeSocket.getAndSet(null)?.close(1000, "Stopped")
+            ringBuffer.clear()
+        }
+    }
+
+    private fun sendAudioFrame(webSocket: WebSocket, pcmBytes: ByteArray) {
+        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+        val payload =
+            """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$b64"}}}"""
+        webSocket.send(payload)
+    }
+
+    companion object {
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .build()
+    }
+}

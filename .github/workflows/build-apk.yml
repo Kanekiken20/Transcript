@@ -1,0 +1,54 @@
+name: Build LiveBilingual APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Run unit tests & assemble arm64-v8a APK
+        run: gradle testDebugUnitTest assembleDebug
+
+      - name: Rename APK for direct sideloading
+        run: cp app/build/outputs/apk/debug/app-debug.apk LiveBilingual-arm64-v8a.apk
+
+      - name: Upload LiveBilingual APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveBilingual-arm64-v8a-APK
+          path: LiveBilingual-arm64-v8a.apk
+
+      - name: Publish direct APK download on GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes 2>/dev/null || true
+          gh release create latest LiveBilingual-arm64-v8a.apk \
+            --title "LiveBilingual Android APK (Latest)" \
+            --notes "Direct arm64-v8a APK built automatically by GitHub Actions." \
+            --latest
