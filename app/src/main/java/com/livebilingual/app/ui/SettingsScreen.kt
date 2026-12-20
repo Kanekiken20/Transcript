@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.EnginePreference
@@ -67,20 +68,26 @@ fun SettingsScreen(
     onSetTheme: (ThemeMode) -> Unit,
     onSetPreferBuiltInMic: (Boolean) -> Unit,
     onSetEngine: (EnginePreference) -> Unit,
+    onSetRawVerbatimMode: (Boolean) -> Unit,
+    onSetGeminiBilingualLock: (Boolean) -> Unit,
     onSetCaptionBgAlpha: (Int) -> Unit,
     onSetClickThroughLocked: (Boolean) -> Unit,
     onSaveGeminiKey: (String) -> Unit,
     onSaveDeepgramKey: (String) -> Unit,
+    onSaveSonioxKey: (String) -> Unit,
     onRequestIgnoreBatteryOptimizations: () -> Unit,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var geminiInput by remember { mutableStateOf("") }
     var deepgramInput by remember { mutableStateOf("") }
+    var sonioxInput by remember { mutableStateOf("") }
     var testingGemini by remember { mutableStateOf(false) }
     var testingDeepgram by remember { mutableStateOf(false) }
+    var testingSoniox by remember { mutableStateOf(false) }
     var geminiResult by remember { mutableStateOf<KeyTestResult?>(null) }
     var deepgramResult by remember { mutableStateOf<KeyTestResult?>(null) }
+    var sonioxResult by remember { mutableStateOf<KeyTestResult?>(null) }
 
     Scaffold(
         topBar = {
@@ -128,12 +135,25 @@ fun SettingsScreen(
                             onClick = { onSetEngine(engine) },
                             shape = SegmentedButtonDefaults.itemShape(idx, EnginePreference.entries.size)
                         ) {
-                            Text(engine.label)
+                            Text(
+                                when (engine) {
+                                    EnginePreference.GEMINI_PRIMARY -> "Gemini"
+                                    EnginePreference.SONIOX_LIVE -> "Soniox"
+                                    EnginePreference.DEEPGRAM_NOVA3 -> "Deepgram"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
                 Text(
-                    text = "If Gemini hits an error or rate limit and a Deepgram key is saved, LiveBilingual automatically fails over to Deepgram Nova-3.",
+                    text = when (prefs.enginePreference) {
+                        EnginePreference.GEMINI_PRIMARY -> "Gemini Live · Raw Verbatim"
+                        EnginePreference.SONIOX_LIVE -> "Soniox stt-rt-v6 · Pure ASR + Live Diarization"
+                        EnginePreference.DEEPGRAM_NOVA3 -> "Deepgram Nova-3 · Backup + Diarization"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -143,6 +163,29 @@ fun SettingsScreen(
 
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Audio & Multi-Hour Stability", style = MaterialTheme.typography.titleSmall)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Raw Verbatim Mode", style = MaterialTheme.typography.bodyLarge)
+                        Text("Preserve fillers, slang, and original wording; disables Deepgram smart formatting.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = prefs.rawVerbatimMode, onCheckedChange = onSetRawVerbatimMode)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Gemini Bilingual Lock", style = MaterialTheme.typography.bodyLarge)
+                        Text("Anchor transcription to English and Egyptian Arabic.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = prefs.geminiBilingualLock, onCheckedChange = onSetGeminiBilingualLock)
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -250,6 +293,7 @@ fun SettingsScreen(
 
                 Text(
                     text = "Gemini status: ${if (prefs.hasGeminiKey) "Saved (AES-GCM)" else "Not set"} · " +
+                        "Soniox status: ${if (prefs.hasSonioxKey) "Saved (AES-GCM)" else "Not set"} · " +
                         "Deepgram status: ${if (prefs.hasDeepgramKey) "Saved (AES-GCM)" else "Not set"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -344,6 +388,43 @@ fun SettingsScreen(
                     }
                 }
                 deepgramResult?.let { res ->
+                    Text(
+                        text = res.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (res.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
+
+                OutlinedTextField(
+                    value = sonioxInput,
+                    onValueChange = { sonioxInput = it; sonioxResult = null },
+                    label = { Text("Update Soniox API Key") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                testingSoniox = true
+                                sonioxResult = apiService.testSonioxKey(sonioxInput)
+                                testingSoniox = false
+                            }
+                        },
+                        enabled = !testingSoniox && sonioxInput.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        if (testingSoniox) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        else Text("Test Key")
+                    }
+                    Button(
+                        onClick = { onSaveSonioxKey(sonioxInput); sonioxInput = "" },
+                        enabled = sonioxInput.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Save Soniox Key") }
+                }
+                sonioxResult?.let { res ->
                     Text(
                         text = res.message,
                         style = MaterialTheme.typography.bodySmall,

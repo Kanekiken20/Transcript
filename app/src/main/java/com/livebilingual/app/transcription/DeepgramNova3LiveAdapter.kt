@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 class DeepgramNova3LiveAdapter(
     private val apiKey: String,
+    private val rawVerbatimMode: Boolean = true,
+    private val hasBackupEngine: Boolean = false,
     private val client: OkHttpClient = defaultHttpClient()
 ) : LiveTranscriptionClient {
 
@@ -56,7 +58,7 @@ class DeepgramNova3LiveAdapter(
                 }
             }
             stoppedByCollector = true
-            accumulator.flushPending()?.let { trySend(TranscriptEvent.Final(it)) }
+            accumulator.flushPendingEvent()?.let { trySend(it) }
             activeSocket.getAndSet(null)?.close(1000, "Capture ended")
         }
 
@@ -87,7 +89,7 @@ class DeepgramNova3LiveAdapter(
                 socketOpen.set(false)
 
                 val request = Request.Builder()
-                    .url(DEEPGRAM_WS_URL)
+                    .url(buildWsUrl(rawVerbatimMode))
                     .header("Authorization", "Token $apiKey")
                     .build()
 
@@ -121,17 +123,18 @@ class DeepgramNova3LiveAdapter(
 
                     private fun handleServerMessage(text: String) {
                         val parsed = WsParsers.parseDeepgramFrame(text) ?: return
-                        val (partial, finalized) = accumulator.onFrame(parsed)
-                        if (finalized != null) {
-                            val now = System.currentTimeMillis()
-                            if (WsParsers.shouldAcceptFinal(finalized, lastFinalText, now - lastFinalAtMs)) {
-                                lastFinalText = finalized
-                                lastFinalAtMs = now
-                                ringBuffer.clear()
-                                trySend(TranscriptEvent.Final(finalized))
+                        accumulator.consume(parsed).forEach { event ->
+                            if (event is TranscriptEvent.Final) {
+                                val now = System.currentTimeMillis()
+                                if (WsParsers.shouldAcceptFinal(event.text, lastFinalText, now - lastFinalAtMs)) {
+                                    lastFinalText = event.text
+                                    lastFinalAtMs = now
+                                    ringBuffer.clear()
+                                    trySend(event)
+                                }
+                            } else {
+                                trySend(event)
                             }
-                        } else if (partial != null) {
-                            trySend(TranscriptEvent.Partial(partial))
                         }
                     }
 
@@ -141,28 +144,41 @@ class DeepgramNova3LiveAdapter(
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         socketOpen.set(false)
+                        accumulator.flushPendingEvent()?.let { trySend(it) }
+                        trySend(TranscriptEvent.FlushInterim)
                         socketClosed.complete(code)
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         socketOpen.set(false)
+                        accumulator.flushPendingEvent()?.let { trySend(it) }
+                        trySend(TranscriptEvent.FlushInterim)
                         consecutiveErrors++
                         val httpCode = response?.code ?: 0
                         val safeMsg = SecretScrubber.scrub(t.message ?: "Deepgram WebSocket error")
-                        if (httpCode == 401 || httpCode == 403 || httpCode == 402 || consecutiveErrors >= 3) {
+                        val authRejected = httpCode == 401 || httpCode == 403
+                        val quotaLimited = httpCode == 402 || httpCode == 429
+                        if (authRejected || (hasBackupEngine && (quotaLimited || consecutiveErrors >= 3))) {
                             trySend(
                                 TranscriptEvent.Error(
-                                    message = if (httpCode == 401 || httpCode == 403) {
+                                    message = if (authRejected) {
                                         "Deepgram API key was rejected ($httpCode)."
                                     } else {
                                         safeMsg
                                     },
-                                    shouldFailover = false
+                                    shouldFailover = hasBackupEngine
                                 )
                             )
                             socketClosed.complete(4401)
                         } else {
-                            socketClosed.complete(1006)
+                            trySend(
+                                TranscriptEvent.Status(
+                                    ConnectionState.RECONNECTING,
+                                    if (quotaLimited) "Deepgram quota reached — retrying shortly…" else "Reconnecting Deepgram…",
+                                    engineName
+                                )
+                            )
+                            socketClosed.complete(if (quotaLimited) 4429 else 1006)
                         }
                     }
                 })
@@ -177,7 +193,10 @@ class DeepgramNova3LiveAdapter(
                 }
 
                 pendingReplay.set(true)
-                delay(minOf(4_000L, 500L * consecutiveErrors.coerceAtLeast(1)))
+                delay(
+                    if (code == 4429) minOf(10_000L, 2_000L * consecutiveErrors.coerceAtLeast(1))
+                    else minOf(5_000L, 400L * consecutiveErrors.coerceAtLeast(1))
+                )
             }
         }
 
@@ -193,7 +212,10 @@ class DeepgramNova3LiveAdapter(
 
     companion object {
         const val DEEPGRAM_WS_URL =
-            "wss://api.deepgram.com/v1/listen?model=nova-3&language=multi&language_hint=en&language_hint=ar&endpointing=100&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&punctuate=true&smart_format=true"
+            "wss://api.deepgram.com/v1/listen?model=nova-3&language=multi&language_hint=en&language_hint=ar&diarize=true&filler_words=true&punctuate=true&smart_format=false&endpointing=150&encoding=linear16&sample_rate=16000&channels=1&interim_results=true"
+
+        fun buildWsUrl(rawVerbatimMode: Boolean): String =
+            DEEPGRAM_WS_URL.replace("smart_format=false", "smart_format=${!rawVerbatimMode}")
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

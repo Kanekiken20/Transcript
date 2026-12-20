@@ -41,7 +41,7 @@ import kotlinx.coroutines.launch
 fun ApiKeySetupSheet(
     apiService: ApiService,
     keystoreInvalidated: Boolean,
-    onSaveKeys: (geminiKey: String, deepgramKey: String) -> Unit,
+    onSaveKeys: (geminiKey: String, sonioxKey: String, deepgramKey: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -49,10 +49,13 @@ fun ApiKeySetupSheet(
 
     var geminiKey by remember { mutableStateOf("") }
     var deepgramKey by remember { mutableStateOf("") }
+    var sonioxKey by remember { mutableStateOf("") }
     var testingGemini by remember { mutableStateOf(false) }
     var testingDeepgram by remember { mutableStateOf(false) }
+    var testingSoniox by remember { mutableStateOf(false) }
     var geminiResult by remember { mutableStateOf<KeyTestResult?>(null) }
     var deepgramResult by remember { mutableStateOf<KeyTestResult?>(null) }
+    var sonioxResult by remember { mutableStateOf<KeyTestResult?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -131,11 +134,49 @@ fun ApiKeySetupSheet(
             }
 
             OutlinedTextField(
-                value = deepgramKey,
+                value = sonioxKey,
                 onValueChange = {
-                    deepgramKey = it
-                    deepgramResult = null
+                    sonioxKey = it
+                    sonioxResult = null
                 },
+                label = { Text("Soniox API Key (Optional — Real-Time ASR)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            testingSoniox = true
+                            sonioxResult = apiService.testSonioxKey(sonioxKey)
+                            testingSoniox = false
+                        }
+                    },
+                    enabled = !testingSoniox && sonioxKey.isNotBlank(),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    if (testingSoniox) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text("Test Soniox")
+                }
+                sonioxResult?.let { res ->
+                    Text(
+                        text = res.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (res.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = deepgramKey,
+                onValueChange = { deepgramKey = it; deepgramResult = null },
                 label = { Text("Deepgram API Key (Optional Backup — Nova-3)") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -183,8 +224,8 @@ fun ApiKeySetupSheet(
             Spacer(modifier = Modifier.height(4.dp))
 
             Button(
-                onClick = { onSaveKeys(geminiKey, deepgramKey) },
-                enabled = geminiKey.isNotBlank() || deepgramKey.isNotBlank(),
+                onClick = { onSaveKeys(geminiKey, sonioxKey, deepgramKey) },
+                enabled = geminiKey.isNotBlank() || sonioxKey.isNotBlank() || deepgramKey.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp)

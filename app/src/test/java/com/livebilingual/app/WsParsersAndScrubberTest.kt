@@ -3,6 +3,7 @@ package com.livebilingual.app
 import com.livebilingual.app.core.SecretScrubber
 import com.livebilingual.app.transcription.DeepgramSentenceAccumulator
 import com.livebilingual.app.transcription.GeminiServerFrame
+import com.livebilingual.app.transcription.SonioxTokenAccumulator
 import com.livebilingual.app.transcription.WsParsers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,7 +16,7 @@ class WsParsersAndScrubberTest {
 
     @Test
     fun buildsExactGeminiSetupFrameWithModelsPrefixAndResumptionHandle() {
-        val initial = WsParsers.buildGeminiSetupJson()
+        val initial = WsParsers.buildGeminiSetupJson(geminiBilingualLock = false)
         assertTrue(initial.contains("\"model\":\"models/gemini-transcribe-live-1\""))
         assertTrue(initial.contains("\"responseModalities\":[\"TEXT\"]"))
         assertTrue(initial.contains("\"languageCodes\":[]"))
@@ -91,7 +92,77 @@ class WsParsersAndScrubberTest {
     }
 
     @Test
-    fun parsesTurnBoundaryAndProtectsLongInterimSpeechFromResetWipe() {
+    fun buildsUpgradedGeminiSetupWithSystemInstructionAndLanguageCodes() {
+        val locked = org.json.JSONObject(WsParsers.buildGeminiSetupJson())
+            .getJSONObject("setup")
+        assertEquals(0.0, locked.getJSONObject("generationConfig").getDouble("temperature"), 0.0)
+        assertTrue(locked.has("systemInstruction"))
+        assertEquals(
+            listOf("en-US", "ar-EG"),
+            (0 until locked.getJSONObject("inputAudioTranscription").getJSONArray("languageCodes").length())
+                .map { locked.getJSONObject("inputAudioTranscription").getJSONArray("languageCodes").getString(it) }
+        )
+        assertTrue(locked.has("realtimeInputConfig"))
+        val auto = org.json.JSONObject(WsParsers.buildGeminiSetupJson(geminiBilingualLock = false))
+            .getJSONObject("setup").getJSONObject("inputAudioTranscription").getJSONArray("languageCodes")
+        assertEquals(0, auto.length())
+    }
+
+    @Test
+    fun parsesTurnBoundaryAndIgnoresModelTurnText() {
+        val frames = WsParsers.parseGeminiFrame(
+            """{"serverContent":{"modelTurn":{"parts":[{"text":"commentary"}]},"inputTranscription":{"text":"spoken"},"turnComplete":true}}"""
+        )
+        assertTrue(frames.contains(GeminiServerFrame.TurnBoundary))
+        assertTrue(frames.contains(GeminiServerFrame.Final("spoken")))
+        assertFalse(frames.any { it is GeminiServerFrame.Interim && it.text == "commentary" })
+        assertFalse(frames.any { it is GeminiServerFrame.Final && it.text == "commentary" })
+    }
+
+    @Test
+    fun accumulatesSonioxTokensWithSpeakerSwitchAndEndToken() {
+        val accumulator = SonioxTokenAccumulator()
+        val provisional1 = accumulator.onFrame(
+            WsParsers.parseSonioxFrame("""{"tokens":[{"text":"the","is_final":false,"speaker":"1"}]}""")!!
+        )
+        val provisional2 = accumulator.onFrame(
+            WsParsers.parseSonioxFrame("""{"tokens":[{"text":"there","is_final":false,"speaker":"1"}]}""")!!
+        )
+        assertEquals("the", (provisional1.single() as com.livebilingual.app.model.TranscriptEvent.Partial).text)
+        assertEquals("there", (provisional2.single() as com.livebilingual.app.model.TranscriptEvent.Partial).text)
+        val switched = accumulator.onFrame(
+            WsParsers.parseSonioxFrame(
+                """{"tokens":[{"text":"Hel","is_final":true,"speaker":"1"},{"text":"lo","is_final":true,"speaker":"1"},{"text":" مرحبا","is_final":true,"speaker":"2"},{"text":"<end>","is_final":true,"speaker":"2"}]}"""
+            )!!
+        )
+        val finals = switched.filterIsInstance<com.livebilingual.app.model.TranscriptEvent.Final>()
+        assertEquals(listOf("Hello", "مرحبا"), finals.map { it.text })
+        assertEquals(listOf("1", "2"), finals.map { it.speakerId })
+        assertFalse(finals.any { it.text.contains("<end>") })
+    }
+
+    @Test
+    fun groupsDeepgramMultiSpeakerWordsIntoSeparateRuns() {
+        val parsed = WsParsers.parseDeepgramFrame(
+            """{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":"hello there","words":[{"word":"hello","speaker":0},{"word":"there","speaker":1}]}]}}"""
+        )!!
+        assertEquals(listOf("1", "2"), parsed.speakerRuns.map { it.speakerId })
+        assertEquals(listOf("hello", "there"), parsed.speakerRuns.map { it.text })
+    }
+
+    @Test
+    fun scrubsGeminiDeepgramAndSonioxApiKeys() {
+        val scrubbed = SecretScrubber.scrub(
+            """{"api_key":"soniox-secret"} Authorization: Bearer dg-secret?key=AIzaSy12345678901234567890"""
+        )
+        assertFalse(scrubbed.contains("soniox-secret"))
+        assertFalse(scrubbed.contains("dg-secret"))
+        assertFalse(scrubbed.contains("AIzaSy"))
+        assertTrue(scrubbed.contains("\"api_key\":\"<REDACTED>\""))
+    }
+
+    @Test
+    fun protectsLongInterimSpeechFromResetWipe() {
         val turnEnd = WsParsers.parseGeminiFrame("""{"serverContent":{"turnComplete":true}}""")
         assertTrue(turnEnd.contains(GeminiServerFrame.TurnBoundary))
 
@@ -99,22 +170,30 @@ class WsParsersAndScrubberTest {
         assertTrue(interrupted.contains(GeminiServerFrame.TurnBoundary))
 
         val longSpeech = "We have been talking for two minutes straight about the architecture and deployment plan"
-        // Normal continuation should NOT prematurely flush
         assertFalse(
             WsParsers.shouldFlushInterimBeforePartial(
                 longSpeech,
                 "$longSpeech for the release"
             )
         )
-        // Sudden short unrelated hypothesis after singing/mumbling MUST flush previous speech first
         assertTrue(WsParsers.shouldFlushInterimBeforePartial(longSpeech, "la la"))
-
         assertTrue(
             WsParsers.shouldFlushInterimBeforePartial(
                 "We have been talking for two minutes straight",
                 "We need"
             )
         )
+    }
+
+    @Test
+    fun parsesTurnBoundaryAndIgnoresModelTurnText() {
+        val modelTurn = WsParsers.parseGeminiFrame(
+            """{"serverContent":{"modelTurn":{"parts":[{"text":"spoken by the assistant"}]},"inputTranscription":{"text":"actual transcript"},"turnComplete":true}}"""
+        )
+        assertTrue(modelTurn.any { it is GeminiServerFrame.Final && it.text == "actual transcript" })
+        assertTrue(modelTurn.contains(GeminiServerFrame.TurnBoundary))
+        assertFalse(modelTurn.any { it is GeminiServerFrame.Final && it.text == "spoken by the assistant" })
+        assertFalse(modelTurn.any { it is GeminiServerFrame.Interim && it.text == "spoken by the assistant" })
     }
 
     @Test

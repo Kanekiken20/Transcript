@@ -143,9 +143,9 @@ class FloatingCaptionOverlay(
                         val dx = event.rawX - touchStartX
                         val dy = event.rawY - touchStartY
                         if (abs(dx) > slopPx || abs(dy) > slopPx) moved = true
-                        val maxOffsetX = ((screenWidth - boxWidth) / 2).coerceAtLeast((24 * density).toInt())
-                        val maxOffsetY = (context.resources.displayMetrics.heightPixels - (120 * density).toInt())
-                            .coerceAtLeast((80 * density).toInt())
+                        val maxOffsetX = ((screenWidth - boxWidth) / 2).coerceAtLeast(0)
+                        val maxOffsetY = (context.resources.displayMetrics.heightPixels - container.height)
+                            .coerceAtLeast((24 * density).toInt())
                         params.x = (startX + dx.toInt()).coerceIn(-maxOffsetX, maxOffsetX)
                         params.y = (startY + dy.toInt()).coerceIn((24 * density).toInt(), maxOffsetY)
                         runCatching { windowManager.updateViewLayout(container, params) }

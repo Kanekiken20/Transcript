@@ -38,8 +38,10 @@ object TranscriptionRuntime {
                 elapsedMs = 0L,
                 segments = emptyList(),
                 interimText = "",
+                interimSpeakerId = null,
                 activeSessionLabel = null,
-                warningBanner = null
+                warningBanner = null,
+                speakerNames = emptyMap()
             )
         }
     }
@@ -49,8 +51,18 @@ object TranscriptionRuntime {
             current.copy(
                 segments = current.segments + segment,
                 interimText = "",
+                interimSpeakerId = null,
                 activeSessionLabel = sessionLabel
             )
+        }
+    }
+
+    fun renameSpeaker(speakerId: String, newName: String) {
+        val name = newName.trim()
+        _state.update { current ->
+            val updated = current.speakerNames.toMutableMap()
+            if (name.isEmpty()) updated.remove(speakerId) else updated[speakerId] = name
+            current.copy(speakerNames = updated)
         }
     }
 }

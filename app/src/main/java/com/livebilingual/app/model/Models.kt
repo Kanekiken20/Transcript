@@ -7,6 +7,7 @@ enum class AudioSourceMode {
 
 enum class EnginePreference(val label: String) {
     GEMINI_PRIMARY("Gemini Live"),
+    SONIOX_LIVE("Soniox Live"),
     DEEPGRAM_NOVA3("Deepgram Nova-3")
 }
 
@@ -29,12 +30,13 @@ data class TranscriptSegment(
     val text: String,
     val timestampMs: Long,
     val offsetMs: Long,
-    val isRtl: Boolean
+    val isRtl: Boolean,
+    val speakerId: String? = null
 )
 
 sealed interface TranscriptEvent {
-    data class Partial(val text: String) : TranscriptEvent
-    data class Final(val text: String) : TranscriptEvent
+    data class Partial(val text: String, val speakerId: String? = null) : TranscriptEvent
+    data class Final(val text: String, val speakerId: String? = null) : TranscriptEvent
     data object FlushInterim : TranscriptEvent
     data class Status(
         val state: ConnectionState,
@@ -58,8 +60,12 @@ data class SessionMeta(
     val audioMode: AudioSourceMode,
     val segmentCount: Int,
     val previewText: String,
-    val summaryMarkdown: String? = null
-)
+    val summaryMarkdown: String? = null,
+    val speakerNames: Map<String, String> = emptyMap()
+) {
+    fun resolveSpeakerLabel(speakerId: String?): String? =
+        speakerId?.let { speakerNames[it]?.takeIf(String::isNotBlank) ?: "Speaker $it" }
+}
 
 data class SessionRecord(
     val meta: SessionMeta,
@@ -70,11 +76,14 @@ data class AppPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val preferBuiltInMic: Boolean = true,
     val enginePreference: EnginePreference = EnginePreference.GEMINI_PRIMARY,
+    val rawVerbatimMode: Boolean = true,
+    val geminiBilingualLock: Boolean = true,
     val captionBgAlphaPercent: Int = 84,
     val clickThroughLocked: Boolean = false,
     val floatingCaptionsEnabled: Boolean = false,
     val hasGeminiKey: Boolean = false,
     val hasDeepgramKey: Boolean = false,
+    val hasSonioxKey: Boolean = false,
     val keystoreInvalidated: Boolean = false
 )
 
@@ -87,8 +96,13 @@ data class LiveRuntimeState(
     val elapsedMs: Long = 0L,
     val segments: List<TranscriptSegment> = emptyList(),
     val interimText: String = "",
+    val interimSpeakerId: String? = null,
     val activeSessionLabel: String? = null,
     val warningBanner: String? = null,
     val floatingOverlayActive: Boolean = false,
-    val clickThroughLocked: Boolean = false
-)
+    val clickThroughLocked: Boolean = false,
+    val speakerNames: Map<String, String> = emptyMap()
+) {
+    fun resolveSpeakerLabel(speakerId: String?): String? =
+        speakerId?.let { speakerNames[it]?.takeIf(String::isNotBlank) ?: "Speaker $it" }
+}

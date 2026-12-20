@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -14,6 +15,45 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
 class SessionStorageTest {
+
+    @Test
+    fun preservesBackwardCompatibilityWithV1JsonlWithoutSpeakerFields() = runTest {
+        val tempDir = Files.createTempDirectory("lb_legacy_test").toFile()
+        try {
+            File(tempDir, "sessions").mkdirs()
+            File(tempDir, "sessions/session_1_1000.jsonl").writeText(
+                """{"id":"old","text":"legacy line","timestampMs":1012,"offsetMs":12,"isRtl":false}"""
+            )
+            File(tempDir, "sessions_index.json").writeText(
+                """[{"id":"1_1000","sessionNumber":1,"label":"Session 1","filename":"sessions/session_1_1000.jsonl","startedAtMs":1000,"updatedAtMs":1012,"durationMs":12,"audioMode":"MIC","segmentCount":1,"previewText":"legacy line"}]"""
+            )
+            val record = SessionStorage(tempDir) { 2 }.loadSession("1_1000")
+            assertNotNull(record)
+            assertNull(record!!.segments.single().speakerId)
+            assertTrue(record.meta.speakerNames.isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun updatesSpeakerNamesAndFormatsMarkdownWithCustomNames() = runTest {
+        val tempDir = Files.createTempDirectory("lb_speaker_test").toFile()
+        try {
+            val storage = SessionStorage(tempDir) { 1 }
+            val meta = storage.createSessionWithFirstSegment(
+                1_000L,
+                AudioSourceMode.MIC,
+                TranscriptSegment("speaker1", "عملت deploy", 13_000L, 12_000L, true, "1")
+            )
+            storage.updateSpeakerNames(meta.id, mapOf("1" to "Ziyad"))
+            val record = storage.loadSession(meta.id)!!
+            assertEquals("Ziyad", record.meta.resolveSpeakerLabel("1"))
+            assertTrue(SessionStorage.formatMarkdown(record).contains("**[00:12] Ziyad:** عملت deploy"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 
     @Test
     fun appendsJsonlIncrementallyAvoidsCollisionsAfterDeleteAndExportsMarkdown() = runTest {

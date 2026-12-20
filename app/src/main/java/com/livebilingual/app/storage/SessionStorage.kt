@@ -130,6 +130,38 @@ class SessionStorage(
             } else {
                 it
             }
+
+            @Synchronized
+            fun updateSpeakerNames(sessionId: String, speakerNames: Map<String, String>): SessionMeta? {
+                val list = listSessions()
+                var target: SessionMeta? = null
+                val normalized = speakerNames.mapValues { it.value.trim() }.filterValues(String::isNotEmpty)
+                val updated = list.map {
+                    if (it.id == sessionId) it.copy(speakerNames = normalized).also { target = it } else it
+                }
+                if (target != null) writeIndex(updated)
+                return target
+            }
+
+            @Synchronized
+            fun updateSegmentSpeakers(sessionId: String, speakerAssignments: Map<Int, String>): Boolean {
+                val meta = listSessions().find { it.id == sessionId } ?: return false
+                val file = File(rootDir, meta.filename)
+                if (!file.exists()) return false
+                val segments = parseJsonl(file.readText(Charsets.UTF_8))
+                val updated = segments.mapIndexed { index, segment ->
+                    segment.copy(speakerId = speakerAssignments[index] ?: segment.speakerId)
+                }
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(updated.joinToString(separator = "\n", postfix = if (updated.isEmpty()) "" else "\n") {
+                    segmentToJsonLine(it)
+                }, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    tmp.delete()
+                    return false
+                }
+                return true
+            }
         }
         if (target != null) writeIndex(updated)
         return target
@@ -184,6 +216,7 @@ class SessionStorage(
                 put("timestampMs", segment.timestampMs)
                 put("offsetMs", segment.offsetMs)
                 put("isRtl", segment.isRtl)
+                segment.speakerId?.let { put("speakerId", it) }
             }.toString()
         }
 
@@ -204,7 +237,8 @@ class SessionStorage(
                                 text = text,
                                 timestampMs = obj.optLong("timestampMs", 0L),
                                 offsetMs = obj.optLong("offsetMs", 0L),
-                                isRtl = obj.optBoolean("isRtl", BidiHelper.isFirstStrongRtl(text))
+                                isRtl = obj.optBoolean("isRtl", BidiHelper.isFirstStrongRtl(text)),
+                                speakerId = obj.optString("speakerId", "").takeIf(String::isNotBlank)
                             )
                         )
                     }
@@ -236,7 +270,12 @@ class SessionStorage(
             sb.appendLine("## Transcript")
             sb.appendLine()
             for (seg in record.segments) {
-                sb.appendLine("**[${BidiHelper.formatOffsetBadge(seg.offsetMs)}]** ${seg.text}")
+                val speaker = record.meta.resolveSpeakerLabel(seg.speakerId)
+                if (speaker == null) {
+                    sb.appendLine("**[${BidiHelper.formatOffsetBadge(seg.offsetMs)}]** ${seg.text}")
+                } else {
+                    sb.appendLine("**[${BidiHelper.formatOffsetBadge(seg.offsetMs)}] $speaker:** ${seg.text}")
+                }
                 sb.appendLine()
             }
             return sb.toString().trimEnd() + "\n"
@@ -256,6 +295,9 @@ class SessionStorage(
             if (!meta.summaryMarkdown.isNullOrBlank()) {
                 put("summaryMarkdown", meta.summaryMarkdown)
             }
+            val names = JSONObject()
+            meta.speakerNames.forEach { (id, name) -> names.put(id, name) }
+            put("speakerNames", names)
         }
 
         private fun metaFromJson(obj: JSONObject): SessionMeta = SessionMeta(
@@ -271,7 +313,12 @@ class SessionStorage(
             }.getOrDefault(AudioSourceMode.MIC),
             segmentCount = obj.optInt("segmentCount", 0),
             previewText = obj.optString("previewText", ""),
-            summaryMarkdown = obj.optString("summaryMarkdown", "").takeIf { it.isNotBlank() }
+            summaryMarkdown = obj.optString("summaryMarkdown", "").takeIf { it.isNotBlank() },
+            speakerNames = obj.optJSONObject("speakerNames")?.let { names ->
+                buildMap {
+                    names.keys().forEach { key -> names.optString(key, "").takeIf(String::isNotBlank)?.let { put(key, it) } }
+                }
+            } ?: emptyMap()
         )
     }
 }

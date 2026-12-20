@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicReference
 class GeminiTranscribeLiveAdapter(
     private val apiKey: String,
     private val hasBackupEngine: Boolean = false,
+    private val rawVerbatimMode: Boolean = true,
+    private val geminiBilingualLock: Boolean = true,
     private val client: OkHttpClient = defaultHttpClient()
 ) : LiveTranscriptionClient {
 
@@ -81,7 +83,13 @@ class GeminiTranscribeLiveAdapter(
 
                 val ws = client.newWebSocket(request, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                        webSocket.send(WsParsers.buildGeminiSetupJson(useHandle))
+                        webSocket.send(
+                            WsParsers.buildGeminiSetupJson(
+                                resumptionHandle = useHandle,
+                                geminiBilingualLock = geminiBilingualLock,
+                                rawVerbatimMode = rawVerbatimMode
+                            )
+                        )
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {

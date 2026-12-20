@@ -119,6 +119,22 @@ class TranscriptionForegroundService : Service() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_RENAME_SPEAKER -> {
+                val speakerId = intent.getStringExtra(EXTRA_SPEAKER_ID).orEmpty()
+                val name = intent.getStringExtra(EXTRA_SPEAKER_NAME).orEmpty()
+                if (speakerId.isNotBlank()) {
+                    serviceScope.launch {
+                        TranscriptionRuntime.renameSpeaker(speakerId, name)
+                        activeSessionId?.let { id ->
+                            withContext(Dispatchers.IO) {
+                                sessionStorage.updateSpeakerNames(id, TranscriptionRuntime.state.value.speakerNames)
+                            }
+                        }
+                        syncOverlayLines()
+                    }
+                }
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 val modeName = intent.getStringExtra(EXTRA_AUDIO_MODE) ?: AudioSourceMode.MIC.name
                 val mode = runCatching { AudioSourceMode.valueOf(modeName) }.getOrDefault(AudioSourceMode.MIC)
@@ -216,11 +232,15 @@ class TranscriptionForegroundService : Service() {
                 val prefs = prefsStore.preferencesFlow.first()
                 val geminiKey = prefsStore.getGeminiApiKey()
                 val deepgramKey = prefsStore.getDeepgramApiKey()
+                val sonioxKey = prefsStore.getSonioxApiKey()
 
                 val client = FailoverTranscriptionClient(
                     preference = prefs.enginePreference,
                     geminiApiKey = geminiKey,
-                    deepgramApiKey = deepgramKey
+                    deepgramApiKey = deepgramKey,
+                    sonioxApiKey = sonioxKey,
+                    rawVerbatimMode = prefs.rawVerbatimMode,
+                    geminiBilingualLock = prefs.geminiBilingualLock
                 )
 
                 TranscriptionRuntime.resetForNewRun(mode, client.engineName)
@@ -258,9 +278,14 @@ class TranscriptionForegroundService : Service() {
                             is TranscriptEvent.Partial -> {
                                 val previousInterim = TranscriptionRuntime.state.value.interimText
                                 if (WsParsers.shouldFlushInterimBeforePartial(previousInterim, event.text)) {
-                                    commitFinalLine(previousInterim)
+                                    commitFinalLine(
+                                        previousInterim,
+                                        TranscriptionRuntime.state.value.interimSpeakerId
+                                    )
                                 }
-                                TranscriptionRuntime.update { it.copy(interimText = event.text) }
+                                TranscriptionRuntime.update {
+                                    it.copy(interimText = event.text, interimSpeakerId = event.speakerId)
+                                }
                                 syncOverlayLines()
                             }
 
@@ -269,13 +294,13 @@ class TranscriptionForegroundService : Service() {
                                     TranscriptionRuntime.state.value.interimText
                                 )
                                 if (pending.isNotEmpty()) {
-                                    commitFinalLine(pending)
+                                    commitFinalLine(pending, TranscriptionRuntime.state.value.interimSpeakerId)
                                     syncOverlayLines()
                                 }
                             }
 
                             is TranscriptEvent.Final -> {
-                                commitFinalLine(event.text)
+                                commitFinalLine(event.text, event.speakerId)
                                 syncOverlayLines()
                             }
 
@@ -321,7 +346,7 @@ class TranscriptionForegroundService : Service() {
         }
     }
 
-    private suspend fun commitFinalLine(rawText: String) {
+    private suspend fun commitFinalLine(rawText: String, speakerId: String? = null) {
         val clean = BidiHelper.normalizeTranscriptText(rawText)
         if (clean.isEmpty()) return
 
@@ -334,7 +359,8 @@ class TranscriptionForegroundService : Service() {
             text = clean,
             timestampMs = now,
             offsetMs = offsetMs,
-            isRtl = BidiHelper.isFirstStrongRtl(clean)
+            isRtl = BidiHelper.isFirstStrongRtl(clean),
+            speakerId = speakerId
         )
 
         val currentId = activeSessionId
@@ -364,8 +390,12 @@ class TranscriptionForegroundService : Service() {
         val lines = ArrayList<String>(3)
         val hasInterim = state.interimText.isNotBlank()
         val maxFinals = if (hasInterim) 2 else 3
-        state.segments.takeLast(maxFinals).forEach { lines.add(it.text) }
-        if (hasInterim) lines.add(state.interimText)
+        state.segments.takeLast(maxFinals).forEach { segment ->
+            lines.add(BidiHelper.formatSpeakerOverlayLine(state.resolveSpeakerLabel(segment.speakerId), segment.text))
+        }
+        if (hasInterim) {
+            lines.add(BidiHelper.formatSpeakerOverlayLine(state.resolveSpeakerLabel(state.interimSpeakerId), state.interimText))
+        }
         overlay.updateCaptionLines(lines)
     }
 
@@ -480,6 +510,9 @@ class TranscriptionForegroundService : Service() {
         const val ACTION_STOP = "com.livebilingual.app.action.STOP"
         const val ACTION_TOGGLE_LOCK = "com.livebilingual.app.action.TOGGLE_LOCK"
         const val ACTION_TOGGLE_OVERLAY = "com.livebilingual.app.action.TOGGLE_OVERLAY"
+        const val ACTION_RENAME_SPEAKER = "com.livebilingual.app.action.RENAME_SPEAKER"
+        const val EXTRA_SPEAKER_ID = "speaker_id"
+        const val EXTRA_SPEAKER_NAME = "speaker_name"
 
         const val EXTRA_AUDIO_MODE = "extra_audio_mode"
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_proj_code"
@@ -514,6 +547,13 @@ class TranscriptionForegroundService : Service() {
             Intent(context, TranscriptionForegroundService::class.java).apply {
                 action = ACTION_TOGGLE_OVERLAY
                 putExtra(EXTRA_SHOW_OVERLAY, show)
+            }
+
+        fun renameSpeakerIntent(context: Context, speakerId: String, speakerName: String): Intent =
+            Intent(context, TranscriptionForegroundService::class.java).apply {
+                action = ACTION_RENAME_SPEAKER
+                putExtra(EXTRA_SPEAKER_ID, speakerId)
+                putExtra(EXTRA_SPEAKER_NAME, speakerName)
             }
     }
 }

@@ -45,6 +45,12 @@ object BidiHelper {
             } else {
                 TextDirectionHeuristics.FIRSTSTRONG_LTR
             }
+
+            fun formatSpeakerOverlayLine(speakerLabel: String?, text: String): String {
+                val caption = formatForAndroidTextView(text).toString()
+                if (speakerLabel.isNullOrBlank()) return caption
+                return "\u2068$speakerLabel:\u2069 $caption"
+            }
             formatter.unicodeWrap(clean, heuristic, true)
         }.getOrNull() ?: clean
     }

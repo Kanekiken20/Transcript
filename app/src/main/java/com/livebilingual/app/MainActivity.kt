@@ -44,6 +44,8 @@ import com.livebilingual.app.ui.MainScreen
 import com.livebilingual.app.ui.SessionDetailScreen
 import com.livebilingual.app.ui.SettingsScreen
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private sealed interface ScreenRoute {
     data object Main : ScreenRoute
@@ -178,7 +180,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenSettings = { route = ScreenRoute.Settings },
                             onStartListening = {
-                                if (!prefs.hasGeminiKey && !prefs.hasDeepgramKey) {
+                                if (!prefs.hasGeminiKey && !prefs.hasDeepgramKey && !prefs.hasSonioxKey) {
                                     showApiKeySheet = true
                                 } else {
                                     beginCaptureFlow(selectedAudioMode)
@@ -186,6 +188,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onStopListening = {
                                 startService(TranscriptionForegroundService.stopIntent(this))
+                            },
+                            onRenameSpeaker = { id, name ->
+                                startService(TranscriptionForegroundService.renameSpeakerIntent(this, id, name))
                             }
                         )
                     }
@@ -215,7 +220,9 @@ class MainActivity : ComponentActivity() {
                                 hasGeminiKey = prefs.hasGeminiKey,
                                 onCopyTranscript = { rec ->
                                     val plain = rec.segments.joinToString("\n") { seg ->
-                                        "[${BidiHelper.formatOffsetBadge(seg.offsetMs)}] ${seg.text}"
+                                        val speaker = rec.meta.resolveSpeakerLabel(seg.speakerId)
+                                        "[${BidiHelper.formatOffsetBadge(seg.offsetMs)}] " +
+                                            (speaker?.let { "$it: " } ?: "") + seg.text
                                     }
                                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     cm.setPrimaryClip(ClipData.newPlainText(rec.meta.label, plain))
@@ -229,14 +236,52 @@ class MainActivity : ComponentActivity() {
                                 onSummarize = { rec ->
                                     val key = prefsStore.getGeminiApiKey().orEmpty()
                                     val transcript = rec.segments.joinToString("\n") { seg ->
-                                        "[${BidiHelper.formatOffsetBadge(seg.offsetMs)}] ${seg.text}"
+                                        val speaker = rec.meta.resolveSpeakerLabel(seg.speakerId)
+                                        "[${BidiHelper.formatOffsetBadge(seg.offsetMs)}] " +
+                                            (speaker?.let { "$it: " } ?: "") + seg.text
                                     }
                                     val res = apiService.summarizeTranscript(key, rec.meta.label, transcript)
                                     res.onSuccess { summary ->
-                                        sessionStorage.saveSummary(rec.meta.id, summary)
-                                        sessions = sessionStorage.listSessions()
+                                        withContext(Dispatchers.IO) {
+                                            sessionStorage.saveSummary(rec.meta.id, summary)
+                                            sessionStorage.listSessions()
+                                        }.also { sessions = it }
                                     }
                                     res
+                                },
+                                onIdentifySpeakers = { rec ->
+                                    val key = prefsStore.getGeminiApiKey().orEmpty()
+                                    apiService.identifySpeakersInTranscript(key, rec.segments).fold(
+                                        onSuccess = { identified ->
+                                            val savedSegments = withContext(Dispatchers.IO) {
+                                                sessionStorage.updateSegmentSpeakers(rec.meta.id, identified.assignments)
+                                            }
+                                            if (!savedSegments) {
+                                                Result.failure(IllegalStateException("Could not save speaker assignments."))
+                                            } else {
+                                                withContext(Dispatchers.IO) {
+                                                    sessionStorage.updateSpeakerNames(rec.meta.id, identified.speakerNames)
+                                                    sessionStorage.listSessions()
+                                                }.also { sessions = it }
+                                                Result.success(Unit)
+                                            }
+                                        },
+                                        onFailure = { Result.failure(it) }
+                                    )
+                                },
+                                onRenameSpeaker = { id, name ->
+                                    scope.launch(Dispatchers.IO) {
+                                        val names = record.meta.speakerNames.toMutableMap()
+                                        if (name.isBlank()) names.remove(id) else names[id] = name.trim()
+                                        sessionStorage.updateSpeakerNames(record.meta.id, names)
+                                        val latestSessions = sessionStorage.listSessions()
+                                        withContext(Dispatchers.Main) {
+                                            sessions = latestSessions
+                                            if (TranscriptionRuntime.state.value.activeSessionLabel == record.meta.label) {
+                                                TranscriptionRuntime.renameSpeaker(id, name)
+                                            }
+                                        }
+                                    }
                                 },
                                 onDelete = { id ->
                                     sessionStorage.deleteSession(id)
@@ -261,6 +306,12 @@ class MainActivity : ComponentActivity() {
                             onSetEngine = { eng ->
                                 scope.launch { prefsStore.setEnginePreference(eng) }
                             },
+                            onSetRawVerbatimMode = { enabled ->
+                                scope.launch { prefsStore.setRawVerbatimMode(enabled) }
+                            },
+                            onSetGeminiBilingualLock = { enabled ->
+                                scope.launch { prefsStore.setGeminiBilingualLock(enabled) }
+                            },
                             onSetCaptionBgAlpha = { alpha ->
                                 scope.launch { prefsStore.setCaptionBgAlpha(alpha) }
                             },
@@ -284,6 +335,12 @@ class MainActivity : ComponentActivity() {
                                     TranscriptionRuntime.postMessage("Deepgram API key saved securely.")
                                 }
                             },
+                            onSaveSonioxKey = { key ->
+                                scope.launch {
+                                    prefsStore.saveSonioxApiKey(key)
+                                    TranscriptionRuntime.postMessage("Soniox API key saved securely.")
+                                }
+                            },
                             onRequestIgnoreBatteryOptimizations = {
                                 requestIgnoreBatteryOptimizations()
                             },
@@ -296,9 +353,10 @@ class MainActivity : ComponentActivity() {
                     ApiKeySetupSheet(
                         apiService = apiService,
                         keystoreInvalidated = prefs.keystoreInvalidated,
-                        onSaveKeys = { geminiKey, deepgramKey ->
+                        onSaveKeys = { geminiKey, sonioxKey, deepgramKey ->
                             lifecycleScope.launch {
                                 if (geminiKey.isNotBlank()) prefsStore.saveGeminiApiKey(geminiKey)
+                                if (sonioxKey.isNotBlank()) prefsStore.saveSonioxApiKey(sonioxKey)
                                 if (deepgramKey.isNotBlank()) prefsStore.saveDeepgramApiKey(deepgramKey)
                                 showApiKeySheet = false
                                 beginCaptureFlow(selectedAudioMode)

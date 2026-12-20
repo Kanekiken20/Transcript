@@ -197,12 +197,17 @@ fun SessionDetailScreen(
     onCopyTranscript: (SessionRecord) -> Unit,
     onExportMarkdown: (SessionRecord) -> Unit,
     onSummarize: suspend (SessionRecord) -> Result<String>,
+    onIdentifySpeakers: suspend (SessionRecord) -> Result<Unit>,
+    onRenameSpeaker: (String, String) -> Unit,
     onDelete: (String) -> Unit,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var summarizing by remember { mutableStateOf(false) }
     var summaryError by remember { mutableStateOf<String?>(null) }
+    var identifying by remember { mutableStateOf(false) }
+    var identifyError by remember { mutableStateOf<String?>(null) }
+    var editingSpeakerId by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -317,6 +322,36 @@ fun SessionDetailScreen(
                 }
             }
 
+            if (hasGeminiKey && record.segments.size >= 2 && record.segments.none { it.speakerId != null }) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    identifying = true
+                                    identifyError = null
+                                    onIdentifySpeakers(record).onFailure {
+                                        identifyError = it.message ?: "Speaker identification failed."
+                                    }
+                                    identifying = false
+                                }
+                            },
+                            enabled = !identifying,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) {
+                            if (identifying) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(if (identifying) "Identifying speakers…" else "Identify Speakers (AI)")
+                        }
+                        identifyError?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+
             if (!record.meta.summaryMarkdown.isNullOrBlank()) {
                 item {
                     Card(
@@ -347,26 +382,39 @@ fun SessionDetailScreen(
             }
 
             items(record.segments, key = { it.id }) { seg ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Text(
-                        text = BidiHelper.formatOffsetBadge(seg.offsetMs),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(52.dp)
-                    )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = BidiHelper.formatOffsetBadge(seg.offsetMs),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        seg.speakerId?.let { speakerId ->
+                            SpeakerBadgeChip(
+                                speakerId = speakerId,
+                                label = record.meta.resolveSpeakerLabel(speakerId) ?: "Speaker $speakerId",
+                                onClick = { editingSpeakerId = speakerId }
+                            )
+                        }
+                    }
                     Text(
                         text = seg.text,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            textDirection = TextDirection.Content
-                        ),
-                        modifier = Modifier.weight(1f)
+                        style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
         }
+    }
+    editingSpeakerId?.let { id ->
+        RenameSpeakerDialog(
+            speakerId = id,
+            currentName = record.meta.speakerNames[id] ?: "Speaker $id",
+            onSave = { name ->
+                onRenameSpeaker(id, name)
+                editingSpeakerId = null
+            },
+            onDismiss = { editingSpeakerId = null }
+        )
     }
 }

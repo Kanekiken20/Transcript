@@ -1,13 +1,12 @@
 # LiveBilingual — Standalone Android App (Kotlin + Jetpack Compose)
 
-Complete single-module Android project implementing **LiveBilingual Master Prompt v6** (Min SDK 29, Target SDK 35, `arm64-v8a`, zero NDK/C++, zero accounts, zero login).
+Complete single-module Android project implementing **LiveBilingual v1.1.0** (Min SDK 29, Target SDK 35, `arm64-v8a`, zero NDK/C++, zero accounts, zero login). This is an in-place upgrade of `com.livebilingual.app` with `versionCode = 2`.
 
 ## Features Included
 - **Audio Capture (`AudioCaptureManager` + `TranscriptionForegroundService`)**: Mic Mode (`AudioSource.MIC`, built-in mic routing, silenced-mic callback), Device Audio Mode (`AudioPlaybackCapture` with single-use `MediaProjection` acquired strictly after `startForeground()`), >3 s all-zero blocked-audio banner, bounded non-ref-counted `PARTIAL_WAKE_LOCK`, and one-tap battery optimization exemption prompt.
-- **Two True WebSocket Streaming Engines (`LiveTranscriptionClient`)**:
-  - Primary: **Gemini `gemini-transcribe-live-1`** with exact `models/gemini-transcribe-live-1` setup frame, continuous 100 ms PCM streaming, 48,000-byte circular `PcmRingBuffer`, graceful `goAway` rotation, `sessionResumptionUpdate.newHandle` fallback, and unexpected-drop / WS `1008` lossless replay.
-  - Backup / Switchable: **Deepgram `nova-3`** (`language=multi&language_hint=en&language_hint=ar`) with automatic failover on Gemini error/rate limit.
-- **Crash-Safe Local Storage (`SessionStorage`)**: Append-only JSONL files in app-private storage, monotonic `Session 1 / 2 / 3` numbering, one-swipe delete, Copy, Markdown (`.md`) export via `CreateDocument`, and on-demand **Summarize / Action Items** (`gemini-3.8-flash:generateContent`).
+- **Three Selectable WebSocket Streaming Engines (`LiveTranscriptionClient`)**: Gemini Live raw-verbatim transcription, Soniox `stt-rt-v6` pure ASR with token-level speaker diarization, and Deepgram Nova-3 diarization; configured engines share the captured PCM stream for multi-hop failover.
+- **Speaker Identification & Naming**: Native diarization labels, accessible color badges, instant speaker renaming, on-demand Gemini speaker assignment for sessions without native labels, and speaker-aware Copy / Markdown export.
+- **Crash-Safe Local Storage (`SessionStorage`)**: Backwards-compatible append-only JSONL files in app-private storage, monotonic `Session 1 / 2 / 3` numbering, one-swipe delete, Copy, Markdown (`.md`) export via `CreateDocument`, and on-demand **Summarize / Action Items** (`gemini-3.8-flash:generateContent`).
 - **Security**: Hardware-backed **Android Keystore AES-256-GCM** + Jetpack DataStore (fresh 12-byte random IV per encryption), URL & header secret scrubbing, and **Test Key** validation.
 - **Material 3 UI & Native Floating Live-Captions Overlay**: Dynamic Color + neutral Light/Dark fallback, mixed Arabic + English `TextDirection.Content` / `BidiFormatter`, native `WindowManager` `FrameLayout + TextView` floating 2–3 line box (`55%–100%` background alpha, `100%` opaque text), smooth drag, one-tap expand, and Click-Through Lock with unlock in both the persistent notification and Main Screen.
 

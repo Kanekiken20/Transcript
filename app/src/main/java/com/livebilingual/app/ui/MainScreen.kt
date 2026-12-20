@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.align
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,6 +43,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +60,8 @@ import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.AudioSourceMode
 import com.livebilingual.app.model.ConnectionState
 import com.livebilingual.app.model.LiveRuntimeState
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,23 +76,32 @@ fun MainScreen(
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onStartListening: () -> Unit,
-    onStopListening: () -> Unit
+    onStopListening: () -> Unit,
+    onRenameSpeaker: (String, String) -> Unit = { _, _ -> }
 ) {
     val isActive = runtime.connectionState == ConnectionState.LISTENING ||
         runtime.connectionState == ConnectionState.CONNECTING ||
         runtime.connectionState == ConnectionState.RECONNECTING
 
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var isNearBottom by remember { mutableStateOf(true) }
+    var editingSpeakerId by remember { mutableStateOf<String?>(null) }
     val itemCount = runtime.segments.size + if (runtime.interimText.isNotBlank()) 1 else 0
 
     LaunchedEffect(itemCount, runtime.interimText.length / 28) {
         if (itemCount > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val nearBottom = itemCount <= 2 || lastVisible >= (itemCount - 3)
+            isNearBottom = nearBottom
             if (nearBottom) {
                 listState.scrollToItem(itemCount - 1)
             }
         }
+    }
+    LaunchedEffect(listState, itemCount) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { lastVisible -> isNearBottom = itemCount <= 2 || lastVisible >= itemCount - 3 }
     }
 
     Scaffold(
@@ -298,65 +315,96 @@ fun MainScreen(
                     }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(runtime.segments, key = { it.id }) { seg ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = BidiHelper.formatOffsetBadge(seg.offsetMs),
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(50.dp)
-                            )
-                            Text(
-                                text = seg.text,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    textDirection = TextDirection.Content
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    if (runtime.interimText.isNotBlank()) {
-                        item(key = "live_interim") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(runtime.segments, key = { it.id }) { seg ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = BidiHelper.formatOffsetBadge(seg.offsetMs),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    seg.speakerId?.let { speakerId ->
+                                        SpeakerBadgeChip(
+                                            speakerId = speakerId,
+                                            label = runtime.resolveSpeakerLabel(speakerId) ?: "Speaker $speakerId",
+                                            onClick = { editingSpeakerId = speakerId }
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = "Live",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace
-                                    ),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.width(50.dp)
-                                )
-                                Text(
-                                    text = runtime.interimText,
-                                    style = MaterialTheme.typography.bodyLarge.copy(
-                                        textDirection = TextDirection.Content
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f)
+                                    text = seg.text,
+                                    style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             }
+                        }
+
+                        if (runtime.interimText.isNotBlank()) {
+                            item(key = "live_interim") {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Live",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        runtime.interimSpeakerId?.let { speakerId ->
+                                            SpeakerBadgeChip(
+                                                speakerId = speakerId,
+                                                label = runtime.resolveSpeakerLabel(speakerId) ?: "Speaker $speakerId",
+                                                onClick = { editingSpeakerId = speakerId }
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = runtime.interimText,
+                                        style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (isActive && !isNearBottom) {
+                        TextButton(
+                            onClick = {
+                                if (itemCount > 0) {
+                                    scope.launch { listState.animateScrollToItem(itemCount - 1) }
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                        ) {
+                            Text("Jump to live")
                         }
                     }
                 }
             }
         }
+    }
+    editingSpeakerId?.let { id ->
+        RenameSpeakerDialog(
+            speakerId = id,
+            currentName = runtime.speakerNames[id] ?: "Speaker $id",
+            onSave = { name ->
+                onRenameSpeaker(id, name)
+                editingSpeakerId = null
+            },
+            onDismiss = { editingSpeakerId = null }
+        )
     }
 }
 

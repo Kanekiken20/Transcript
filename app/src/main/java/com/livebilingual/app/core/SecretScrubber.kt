@@ -11,6 +11,10 @@ object SecretScrubber {
         RegexOption.IGNORE_CASE
     )
     private val rawGeminiKeyRegex = Regex("AIza[0-9A-Za-z_-]{20,}")
+    private val sonioxJsonKeyRegex = Regex(
+        "(\"api_key\"\\s*:\\s*\")[^\"]*(\")",
+        RegexOption.IGNORE_CASE
+    )
 
     fun scrub(input: String?): String {
         if (input.isNullOrEmpty()) return ""
@@ -18,6 +22,7 @@ object SecretScrubber {
             .replace(queryKeyRegex, "$1<REDACTED>")
             .replace(authHeaderRegex, "$1<REDACTED>")
             .replace(googHeaderRegex, "$1<REDACTED>")
+            .replace(sonioxJsonKeyRegex, "$1<REDACTED>$2")
             .replace(rawGeminiKeyRegex, "<REDACTED>")
     }
 }

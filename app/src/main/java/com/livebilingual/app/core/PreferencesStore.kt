@@ -24,6 +24,9 @@ class PreferencesStore(private val context: Context) {
     private object Keys {
         val GEMINI_KEY_ENC = stringPreferencesKey("gemini_api_key_enc")
         val DEEPGRAM_KEY_ENC = stringPreferencesKey("deepgram_api_key_enc")
+        val SONIOX_KEY_ENC = stringPreferencesKey("soniox_api_key_enc")
+        val RAW_VERBATIM_MODE = booleanPreferencesKey("raw_verbatim_mode")
+        val GEMINI_BILINGUAL_LOCK = booleanPreferencesKey("gemini_bilingual_lock")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val PREFER_BUILTIN_MIC = booleanPreferencesKey("prefer_builtin_mic")
         val ENGINE_PREFERENCE = stringPreferencesKey("engine_preference")
@@ -36,7 +39,9 @@ class PreferencesStore(private val context: Context) {
     val preferencesFlow: Flow<AppPreferences> = context.liveBilingualDataStore.data.map { prefs ->
         val gemRes = KeystoreCipher.decrypt(prefs[Keys.GEMINI_KEY_ENC])
         val dgRes = KeystoreCipher.decrypt(prefs[Keys.DEEPGRAM_KEY_ENC])
-        val invalidated = gemRes is DecryptResult.KeyInvalidated || dgRes is DecryptResult.KeyInvalidated
+        val sxRes = KeystoreCipher.decrypt(prefs[Keys.SONIOX_KEY_ENC])
+        val invalidated = gemRes is DecryptResult.KeyInvalidated ||
+            dgRes is DecryptResult.KeyInvalidated || sxRes is DecryptResult.KeyInvalidated
 
         AppPreferences(
             themeMode = runCatching {
@@ -46,11 +51,14 @@ class PreferencesStore(private val context: Context) {
             enginePreference = runCatching {
                 EnginePreference.valueOf(prefs[Keys.ENGINE_PREFERENCE] ?: EnginePreference.GEMINI_PRIMARY.name)
             }.getOrDefault(EnginePreference.GEMINI_PRIMARY),
+            rawVerbatimMode = prefs[Keys.RAW_VERBATIM_MODE] ?: true,
+            geminiBilingualLock = prefs[Keys.GEMINI_BILINGUAL_LOCK] ?: true,
             captionBgAlphaPercent = (prefs[Keys.CAPTION_BG_ALPHA] ?: 84).coerceIn(55, 100),
             clickThroughLocked = prefs[Keys.CLICK_THROUGH_LOCKED] ?: false,
             floatingCaptionsEnabled = prefs[Keys.FLOATING_CAPTIONS_ENABLED] ?: false,
             hasGeminiKey = gemRes is DecryptResult.Success,
             hasDeepgramKey = dgRes is DecryptResult.Success,
+            hasSonioxKey = sxRes is DecryptResult.Success,
             keystoreInvalidated = invalidated
         )
     }
@@ -75,6 +83,18 @@ class PreferencesStore(private val context: Context) {
                 clearInvalidatedKeys()
                 null
             }
+
+            suspend fun getSonioxApiKey(): String? {
+                val enc = context.liveBilingualDataStore.data.first()[Keys.SONIOX_KEY_ENC]
+                return when (val res = KeystoreCipher.decrypt(enc)) {
+                    is DecryptResult.Success -> res.plaintext
+                    is DecryptResult.KeyInvalidated -> {
+                        clearInvalidatedKeys()
+                        null
+                    }
+                    DecryptResult.Empty -> null
+                }
+            }
             DecryptResult.Empty -> null
         }
     }
@@ -98,6 +118,14 @@ class PreferencesStore(private val context: Context) {
             } else {
                 prefs[Keys.DEEPGRAM_KEY_ENC] = KeystoreCipher.encrypt(trimmed)
             }
+
+            suspend fun saveSonioxApiKey(rawKey: String) {
+                val trimmed = rawKey.trim()
+                context.liveBilingualDataStore.edit { prefs ->
+                    if (trimmed.isEmpty()) prefs.remove(Keys.SONIOX_KEY_ENC)
+                    else prefs[Keys.SONIOX_KEY_ENC] = KeystoreCipher.encrypt(trimmed)
+                }
+            }
         }
     }
 
@@ -106,7 +134,16 @@ class PreferencesStore(private val context: Context) {
         context.liveBilingualDataStore.edit { prefs ->
             prefs.remove(Keys.GEMINI_KEY_ENC)
             prefs.remove(Keys.DEEPGRAM_KEY_ENC)
+            prefs.remove(Keys.SONIOX_KEY_ENC)
         }
+    }
+
+    suspend fun setRawVerbatimMode(enabled: Boolean) {
+        context.liveBilingualDataStore.edit { it[Keys.RAW_VERBATIM_MODE] = enabled }
+    }
+
+    suspend fun setGeminiBilingualLock(enabled: Boolean) {
+        context.liveBilingualDataStore.edit { it[Keys.GEMINI_BILINGUAL_LOCK] = enabled }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {

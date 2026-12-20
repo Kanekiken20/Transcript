@@ -1,6 +1,8 @@
 package com.livebilingual.app.transcription
 
 import com.livebilingual.app.core.BidiHelper
+import com.livebilingual.app.core.SecretScrubber
+import com.livebilingual.app.model.TranscriptEvent
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -14,25 +16,62 @@ sealed interface GeminiServerFrame {
     data object Ignored : GeminiServerFrame
 }
 
+data class SpeakerRun(val speakerId: String?, val text: String)
 data class DeepgramParsedFrame(
     val transcript: String,
     val isFinal: Boolean,
-    val speechFinal: Boolean
+    val speechFinal: Boolean,
+    val speakerRuns: List<SpeakerRun> = emptyList()
+)
+
+data class SonioxToken(val text: String, val isFinal: Boolean, val speakerId: String?)
+data class SonioxParsedFrame(
+    val tokens: List<SonioxToken>,
+    val finished: Boolean,
+    val errorCode: String?,
+    val errorMessage: String?
 )
 
 object WsParsers {
     const val GEMINI_MODEL_RESOURCE = "models/gemini-transcribe-live-1"
+    const val SONIOX_MODEL = "stt-rt-v6"
 
-    fun buildGeminiSetupJson(resumptionHandle: String? = null): String {
+    private const val GEMINI_RAW_INSTRUCTION =
+        "You are a strict raw verbatim speech-to-text transcriber for spoken English and Egyptian Arabic (ar-EG). " +
+            "Preserve every spoken word, slang term, filler word, hesitation, and mid-sentence code-switch in its original " +
+            "script (Arabic script for Arabic/Egyptian dialect, Latin script for English). NEVER translate between Arabic " +
+            "and English, NEVER rewrite Egyptian dialect into Modern Standard Arabic, NEVER polish grammar, and NEVER " +
+            "generate conversational replies. Ignore singing, humming, coughing, or background noise silently."
+
+    fun buildGeminiSetupJson(
+        resumptionHandle: String? = null,
+        geminiBilingualLock: Boolean = true,
+        rawVerbatimMode: Boolean = true
+    ): String {
         val setup = JSONObject().apply {
             put("model", GEMINI_MODEL_RESOURCE)
             put(
                 "generationConfig",
-                JSONObject().put("responseModalities", JSONArray().put("TEXT"))
+                JSONObject()
+                    .put("responseModalities", JSONArray().put("TEXT"))
+                    .put("temperature", 0.0)
             )
+            if (rawVerbatimMode) {
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", GEMINI_RAW_INSTRUCTION))))
+            }
             put(
                 "inputAudioTranscription",
-                JSONObject().put("languageCodes", JSONArray())
+                JSONObject().put(
+                    "languageCodes",
+                    if (geminiBilingualLock) JSONArray().put("en-US").put("ar-EG") else JSONArray()
+                )
+            )
+            put(
+                "realtimeInputConfig",
+                JSONObject().put(
+                    "automaticActivityDetection",
+                    JSONObject().put("disabled", false).put("silenceDurationMs", 1200)
+                )
             )
             if (!resumptionHandle.isNullOrBlank()) {
                 put("sessionResumption", JSONObject().put("handle", resumptionHandle))
@@ -44,164 +83,256 @@ object WsParsers {
     fun parseGeminiFrame(rawJson: String): List<GeminiServerFrame> {
         val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
         val events = ArrayList<GeminiServerFrame>(2)
-
-        if (json.has("setupComplete")) {
-            events.add(GeminiServerFrame.SetupComplete)
+        if (json.has("setupComplete")) events.add(GeminiServerFrame.SetupComplete)
+        json.optJSONObject("goAway")?.let {
+            events.add(GeminiServerFrame.GoAway(it.optString("timeLeft", "")))
         }
-
-        val goAway = json.optJSONObject("goAway")
-        if (goAway != null) {
-            events.add(GeminiServerFrame.GoAway(goAway.optString("timeLeft", "")))
-        }
-
-        val resumption = json.optJSONObject("sessionResumptionUpdate")
-        if (resumption != null) {
+        json.optJSONObject("sessionResumptionUpdate")?.let { resumption ->
             val handle = resumption.optString("newHandle", "")
-            val resumable = resumption.optBoolean("resumable", false)
             if (handle.isNotBlank()) {
-                events.add(GeminiServerFrame.SessionResumption(handle, resumable))
+                events.add(GeminiServerFrame.SessionResumption(handle, resumption.optBoolean("resumable", false)))
             }
         }
-
-        val content = json.optJSONObject("serverContent")
-        if (content != null) {
-            val interim = content.optJSONObject("interimInputTranscription")
+        json.optJSONObject("serverContent")?.let { content ->
+            content.optJSONObject("interimInputTranscription")
                 ?.optString("text", "")
-                ?.let { BidiHelper.normalizeTranscriptText(it) }
-                .orEmpty()
-            if (interim.isNotEmpty()) {
-                events.add(GeminiServerFrame.Interim(interim))
-            }
-
-            val finalTxt = content.optJSONObject("inputTranscription")
+                ?.let(BidiHelper::normalizeTranscriptText)
+                ?.takeIf(String::isNotEmpty)
+                ?.let { events.add(GeminiServerFrame.Interim(it)) }
+            content.optJSONObject("inputTranscription")
                 ?.optString("text", "")
-                ?.let { BidiHelper.normalizeTranscriptText(it) }
-                .orEmpty()
-            if (finalTxt.isNotEmpty()) {
-                events.add(GeminiServerFrame.Final(finalTxt))
-            }
-
+                ?.let(BidiHelper::normalizeTranscriptText)
+                ?.takeIf(String::isNotEmpty)
+                ?.let { events.add(GeminiServerFrame.Final(it)) }
             if (content.optBoolean("turnComplete", false) || content.optBoolean("interrupted", false)) {
                 events.add(GeminiServerFrame.TurnBoundary)
             }
         }
-
         return events
+    }
+
+    fun buildSonioxConfigJson(apiKey: String, includeLanguageHints: Boolean = true): String =
+        JSONObject().apply {
+            put("api_key", apiKey)
+            put("model", SONIOX_MODEL)
+            put("audio_format", "pcm_s16le")
+            put("sample_rate", 16000)
+            put("num_channels", 1)
+            if (includeLanguageHints) {
+                put("language_hints", JSONArray().put("en").put("ar"))
+                put("enable_language_identification", true)
+                put("enable_speaker_diarization", true)
+                put("enable_endpoint_detection", true)
+            }
+        }.toString()
+
+    fun parseSonioxFrame(rawJson: String): SonioxParsedFrame? {
+        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val rawTokens = json.optJSONArray("tokens") ?: JSONArray()
+        val tokens = buildList {
+            for (i in 0 until rawTokens.length()) {
+                val token = rawTokens.optJSONObject(i) ?: continue
+                val text = token.optString("text", "")
+                if (text.isNotEmpty()) {
+                    add(
+                        SonioxToken(
+                            text = text,
+                            isFinal = token.optBoolean("is_final", false),
+                            speakerId = token.optString("speaker", "").takeIf(String::isNotBlank)
+                        )
+                    )
+                }
+            }
+        }
+        val errorCode = json.opt("error_code")?.takeUnless { it == JSONObject.NULL }?.toString()
+        val errorMessage = json.optString("error_message", "").takeIf(String::isNotBlank)
+        return SonioxParsedFrame(tokens, json.optBoolean("finished", false), errorCode, errorMessage)
     }
 
     fun parseDeepgramFrame(rawJson: String): DeepgramParsedFrame? {
         val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
         if (json.optString("type") != "Results") return null
-        val channel = json.optJSONObject("channel") ?: return null
-        val alternatives = channel.optJSONArray("alternatives") ?: return null
-        if (alternatives.length() == 0) return null
-        val transcript = BidiHelper.normalizeTranscriptText(
-            alternatives.optJSONObject(0)?.optString("transcript", "").orEmpty()
-        )
-        return DeepgramParsedFrame(
-            transcript = transcript,
-            isFinal = json.optBoolean("is_final", false),
-            speechFinal = json.optBoolean("speech_final", false)
-        )
+        val alternative = json.optJSONObject("channel")
+            ?.optJSONArray("alternatives")
+            ?.optJSONObject(0) ?: return null
+        val words = alternative.optJSONArray("words") ?: JSONArray()
+        val runs = ArrayList<SpeakerRun>()
+        var currentSpeaker: String? = null
+        val currentWords = ArrayList<String>()
+        var sawSpeaker = false
+        fun finishRun() {
+            if (currentWords.isNotEmpty()) {
+                runs.add(SpeakerRun(currentSpeaker, currentWords.joinToString(" ")))
+                currentWords.clear()
+            }
+        }
+        for (i in 0 until words.length()) {
+            val word = words.optJSONObject(i) ?: continue
+            val text = word.optString("punctuated_word", word.optString("word", "")).trim()
+            if (text.isEmpty()) continue
+            val speaker = if (word.has("speaker") && !word.isNull("speaker")) {
+                sawSpeaker = true
+                (word.optInt("speaker", -1) + 1).takeIf { it > 0 }?.toString()
+            } else null
+            if (currentWords.isNotEmpty() && speaker != currentSpeaker) finishRun()
+            if (currentWords.isEmpty()) currentSpeaker = speaker
+            currentWords.add(text)
+        }
+        finishRun()
+        val transcript = BidiHelper.normalizeTranscriptText(alternative.optString("transcript", ""))
+        val normalizedRuns = if (sawSpeaker) runs else emptyList()
+        return DeepgramParsedFrame(transcript, json.optBoolean("is_final", false), json.optBoolean("speech_final", false), normalizedRuns)
     }
 
-    fun shouldAcceptFinal(
-        incomingRaw: String,
-        lastFinalText: String?,
-        msSinceLastFinal: Long
-    ): Boolean {
+    fun shouldAcceptFinal(incomingRaw: String, lastFinalText: String?, msSinceLastFinal: Long): Boolean {
         val clean = BidiHelper.normalizeTranscriptText(incomingRaw)
         if (clean.isEmpty()) return false
         if (lastFinalText == null) return true
-        val prev = BidiHelper.normalizeTranscriptText(lastFinalText)
-        if (clean == prev && msSinceLastFinal < 5_000L) return false
-        return true
+        return clean != BidiHelper.normalizeTranscriptText(lastFinalText) || msSinceLastFinal >= 5_000L
     }
 
     fun endsWithSentencePunctuation(text: String): Boolean {
         val trimmed = text.trimEnd()
-        if (trimmed.isEmpty()) return false
-        val last = trimmed.last()
-        return last == '.' || last == '?' || last == '!' || last == '؟' || last == '۔'
+        return trimmed.isNotEmpty() && trimmed.last() in charArrayOf('.', '?', '!', '؟', '۔')
     }
 
-    /**
-     * Protects accumulated live interim speech from being silently wiped if the streaming model
-     * resets its hypothesis (e.g., after singing, humming, noise, or mid-utterance language switch).
-     */
     fun shouldFlushInterimBeforePartial(previousInterim: String, nextPartial: String): Boolean {
         val prev = BidiHelper.normalizeTranscriptText(previousInterim)
         val next = BidiHelper.normalizeTranscriptText(nextPartial)
         if (prev.length < 16 || next.isEmpty()) return false
-        if (next.startsWith(prev, ignoreCase = true) || prev.startsWith(next, ignoreCase = true)) {
-            return false
-        }
-        val commonPrefixLength = prev.zip(next).takeWhile { (a, b) ->
-            a.equals(b, ignoreCase = true)
-        }.size
+        if (next.startsWith(prev, true) || prev.startsWith(next, true)) return false
+        val commonPrefixLength = prev.zip(next).takeWhile { (a, b) -> a.equals(b, true) }.size
         if (commonPrefixLength >= next.length * 0.65f) return false
-        return next.length < (prev.length * 0.65f)
+        return next.length < prev.length * 0.65f
     }
 
-    /**
-     * Ensures the 3-line native floating caption TextView always displays the most recent words
-     * (Android ignores TruncateAt.START on multi-line TextViews).
-     */
     fun tailOverlayLines(lines: List<String>, maxChars: Int = 180): String {
-        val cleaned = lines.map { BidiHelper.normalizeTranscriptText(it) }.filter { it.isNotEmpty() }
+        val cleaned = lines.map(BidiHelper::normalizeTranscriptText).filter(String::isNotEmpty)
         if (cleaned.isEmpty()) return ""
-        val recent = cleaned.takeLast(3).map { line ->
-            if (line.length <= maxChars) {
-                line
-            } else {
+        return cleaned.takeLast(3).map { line ->
+            if (line.length <= maxChars) line else {
                 val tail = line.takeLast(maxChars)
                 val firstSpace = tail.indexOf(' ')
-                val trimmed = if (firstSpace in 1..24) tail.substring(firstSpace + 1) else tail
-                "…$trimmed"
+                "…" + if (firstSpace in 1..24) tail.substring(firstSpace + 1) else tail
+            }
+        }.joinToString("\n")
+    }
+}
+
+class SonioxTokenAccumulator {
+    private val committedText = StringBuilder()
+    private var activeSpeakerId: String? = null
+    private var provisionalText = ""
+
+    fun onFrame(frame: SonioxParsedFrame): List<TranscriptEvent> {
+        val events = ArrayList<TranscriptEvent>()
+        if (frame.errorCode != null) {
+            events.add(
+                TranscriptEvent.Error(
+                    SecretScrubber.scrub(frame.errorMessage ?: "Soniox error ${frame.errorCode}"),
+                    shouldFailover = false
+                )
+            )
+            return events
+        }
+        provisionalText = ""
+        frame.tokens.forEach { token ->
+            if (token.text == "<end>" || token.text == "<fin>") {
+                flushCommitted(events)
+                return@forEach
+            }
+            if (!token.isFinal) {
+                if (activeSpeakerId == null) activeSpeakerId = token.speakerId
+                provisionalText += token.text
+                return@forEach
+            }
+            if (committedText.isNotEmpty() && token.speakerId != null && token.speakerId != activeSpeakerId) {
+                flushCommitted(events)
+            }
+            if (activeSpeakerId == null) activeSpeakerId = token.speakerId
+            committedText.append(token.text)
+            val current = committedText.toString()
+            if ((current.length >= 40 && WsParsers.endsWithSentencePunctuation(current)) || current.length >= 240) {
+                flushCommitted(events)
             }
         }
-        return recent.joinToString("\n")
+        val visible = BidiHelper.normalizeTranscriptText(committedText.toString() + provisionalText)
+        if (visible.isNotEmpty()) events.add(TranscriptEvent.Partial(visible, activeSpeakerId))
+        if (frame.finished) flushCommitted(events)
+        return events
+    }
+
+    fun flush(): List<TranscriptEvent> = buildList { flushCommitted(this) }
+
+    private fun flushCommitted(events: MutableList<TranscriptEvent>) {
+        val text = BidiHelper.normalizeTranscriptText(committedText.toString())
+        if (text.isNotEmpty()) events.add(TranscriptEvent.Final(text, activeSpeakerId))
+        committedText.clear()
+        activeSpeakerId = null
     }
 }
 
 class DeepgramSentenceAccumulator {
     private val committedParts = ArrayList<String>()
+    private var activeSpeakerId: String? = null
 
     fun onFrame(frame: DeepgramParsedFrame): Pair<String?, String?> {
+        val transcript = frame.transcript
         if (!frame.isFinal) {
-            val combined = buildString {
-                if (committedParts.isNotEmpty()) append(committedParts.joinToString(" "))
-                if (frame.transcript.isNotEmpty()) {
-                    if (isNotEmpty()) append(" ")
-                    append(frame.transcript)
-                }
-            }.trim()
-            return Pair(combined.takeIf { it.isNotEmpty() }, null)
+            val combined = (committedParts + listOfNotNull(transcript.takeIf(String::isNotEmpty))).joinToString(" ").trim()
+            return Pair(combined.takeIf(String::isNotEmpty), null)
         }
-
-        if (frame.transcript.isNotEmpty()) {
-            committedParts.add(frame.transcript)
-        }
-
+        if (transcript.isNotEmpty()) committedParts.add(transcript)
         val currentText = committedParts.joinToString(" ").trim()
-        val shouldFlush = currentText.isNotEmpty() && (
-            frame.speechFinal ||
-                WsParsers.endsWithSentencePunctuation(currentText) ||
-                currentText.length >= 220
+        return if (currentText.isNotEmpty() && (
+                frame.speechFinal || WsParsers.endsWithSentencePunctuation(currentText) || currentText.length >= 220
             )
-
-        return if (shouldFlush) {
+        ) {
             committedParts.clear()
             Pair(null, currentText)
-        } else {
-            Pair(currentText.takeIf { it.isNotEmpty() }, null)
+        } else Pair(currentText.takeIf(String::isNotEmpty), null)
+    }
+
+    fun consume(frame: DeepgramParsedFrame): List<TranscriptEvent> {
+        val events = ArrayList<TranscriptEvent>()
+        val runs = frame.speakerRuns.ifEmpty {
+            listOfNotNull(frame.transcript.takeIf(String::isNotEmpty)?.let { SpeakerRun(null, it) })
         }
+        if (!frame.isFinal) {
+            runs.forEach { events.add(TranscriptEvent.Partial(it.text, it.speakerId)) }
+            return events
+        }
+        for (run in runs) {
+            if (committedParts.isNotEmpty() && run.speakerId != activeSpeakerId) {
+                flush(events)
+            }
+            if (committedParts.isEmpty()) activeSpeakerId = run.speakerId
+            committedParts.add(run.text)
+            val text = committedParts.joinToString(" ").trim()
+            if (WsParsers.endsWithSentencePunctuation(text) || text.length >= 220) flush(events)
+        }
+        if (frame.speechFinal) flush(events)
+        else if (committedParts.isNotEmpty()) {
+            events.add(TranscriptEvent.Partial(committedParts.joinToString(" ").trim(), activeSpeakerId))
+        }
+        return events
     }
 
     fun flushPending(): String? {
         if (committedParts.isEmpty()) return null
         val text = committedParts.joinToString(" ").trim()
         committedParts.clear()
-        return text.takeIf { it.isNotEmpty() }
+        activeSpeakerId = null
+        return text.takeIf(String::isNotEmpty)
+    }
+
+    fun flushPendingEvent(): TranscriptEvent.Final? {
+        val speaker = activeSpeakerId
+        return flushPending()?.let { TranscriptEvent.Final(it, speaker) }
+    }
+
+    private fun flush(events: MutableList<TranscriptEvent>) {
+        val speaker = activeSpeakerId
+        flushPending()?.let { events.add(TranscriptEvent.Final(it, speaker)) }
     }
 }
