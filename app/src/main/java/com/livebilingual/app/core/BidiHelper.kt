@@ -46,7 +46,7 @@ object BidiHelper {
                 TextDirectionHeuristics.FIRSTSTRONG_LTR
             }
             formatter.unicodeWrap(clean, heuristic, true)
-        }.getOrDefault(clean)
+        }.getOrNull() ?: clean
     }
 
     fun formatDurationClock(durationMs: Long): String {
