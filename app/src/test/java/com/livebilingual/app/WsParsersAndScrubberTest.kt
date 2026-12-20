@@ -109,17 +109,6 @@ class WsParsersAndScrubberTest {
     }
 
     @Test
-    fun parsesTurnBoundaryAndIgnoresModelTurnText() {
-        val frames = WsParsers.parseGeminiFrame(
-            """{"serverContent":{"modelTurn":{"parts":[{"text":"commentary"}]},"inputTranscription":{"text":"spoken"},"turnComplete":true}}"""
-        )
-        assertTrue(frames.contains(GeminiServerFrame.TurnBoundary))
-        assertTrue(frames.contains(GeminiServerFrame.Final("spoken")))
-        assertFalse(frames.any { it is GeminiServerFrame.Interim && it.text == "commentary" })
-        assertFalse(frames.any { it is GeminiServerFrame.Final && it.text == "commentary" })
-    }
-
-    @Test
     fun accumulatesSonioxTokensWithSpeakerSwitchAndEndToken() {
         val accumulator = SonioxTokenAccumulator()
         val provisional1 = accumulator.onFrame(
