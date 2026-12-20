@@ -42,14 +42,15 @@ class PreferencesStore(private val context: Context) {
         val sxRes = KeystoreCipher.decrypt(prefs[Keys.SONIOX_KEY_ENC])
         val invalidated = gemRes is DecryptResult.KeyInvalidated ||
             dgRes is DecryptResult.KeyInvalidated || sxRes is DecryptResult.KeyInvalidated
-
         AppPreferences(
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM),
             preferBuiltInMic = prefs[Keys.PREFER_BUILTIN_MIC] ?: true,
             enginePreference = runCatching {
-                EnginePreference.valueOf(prefs[Keys.ENGINE_PREFERENCE] ?: EnginePreference.GEMINI_PRIMARY.name)
+                EnginePreference.valueOf(
+                    prefs[Keys.ENGINE_PREFERENCE] ?: EnginePreference.GEMINI_PRIMARY.name
+                )
             }.getOrDefault(EnginePreference.GEMINI_PRIMARY),
             rawVerbatimMode = prefs[Keys.RAW_VERBATIM_MODE] ?: true,
             geminiBilingualLock = prefs[Keys.GEMINI_BILINGUAL_LOCK] ?: true,
@@ -63,69 +64,41 @@ class PreferencesStore(private val context: Context) {
         )
     }
 
-    suspend fun getGeminiApiKey(): String? {
-        val enc = context.liveBilingualDataStore.data.first()[Keys.GEMINI_KEY_ENC]
-        return when (val res = KeystoreCipher.decrypt(enc)) {
-            is DecryptResult.Success -> res.plaintext
+    suspend fun getGeminiApiKey(): String? = decryptKey(Keys.GEMINI_KEY_ENC)
+
+    suspend fun getDeepgramApiKey(): String? = decryptKey(Keys.DEEPGRAM_KEY_ENC)
+
+    suspend fun getSonioxApiKey(): String? = decryptKey(Keys.SONIOX_KEY_ENC)
+
+    private suspend fun decryptKey(key: Preferences.Key<String>): String? {
+        val encrypted = context.liveBilingualDataStore.data.first()[key]
+        return when (val result = KeystoreCipher.decrypt(encrypted)) {
+            is DecryptResult.Success -> result.plaintext
             is DecryptResult.KeyInvalidated -> {
                 clearInvalidatedKeys()
                 null
-            }
-            DecryptResult.Empty -> null
-        }
-    }
-
-    suspend fun getDeepgramApiKey(): String? {
-        val enc = context.liveBilingualDataStore.data.first()[Keys.DEEPGRAM_KEY_ENC]
-        return when (val res = KeystoreCipher.decrypt(enc)) {
-            is DecryptResult.Success -> res.plaintext
-            is DecryptResult.KeyInvalidated -> {
-                clearInvalidatedKeys()
-                null
-            }
-
-            suspend fun getSonioxApiKey(): String? {
-                val enc = context.liveBilingualDataStore.data.first()[Keys.SONIOX_KEY_ENC]
-                return when (val res = KeystoreCipher.decrypt(enc)) {
-                    is DecryptResult.Success -> res.plaintext
-                    is DecryptResult.KeyInvalidated -> {
-                        clearInvalidatedKeys()
-                        null
-                    }
-                    DecryptResult.Empty -> null
-                }
             }
             DecryptResult.Empty -> null
         }
     }
 
     suspend fun saveGeminiApiKey(rawKey: String) {
-        val trimmed = rawKey.trim()
-        context.liveBilingualDataStore.edit { prefs ->
-            if (trimmed.isEmpty()) {
-                prefs.remove(Keys.GEMINI_KEY_ENC)
-            } else {
-                prefs[Keys.GEMINI_KEY_ENC] = KeystoreCipher.encrypt(trimmed)
-            }
-        }
+        saveEncryptedKey(Keys.GEMINI_KEY_ENC, rawKey)
     }
 
     suspend fun saveDeepgramApiKey(rawKey: String) {
+        saveEncryptedKey(Keys.DEEPGRAM_KEY_ENC, rawKey)
+    }
+
+    suspend fun saveSonioxApiKey(rawKey: String) {
+        saveEncryptedKey(Keys.SONIOX_KEY_ENC, rawKey)
+    }
+
+    private suspend fun saveEncryptedKey(key: Preferences.Key<String>, rawKey: String) {
         val trimmed = rawKey.trim()
         context.liveBilingualDataStore.edit { prefs ->
-            if (trimmed.isEmpty()) {
-                prefs.remove(Keys.DEEPGRAM_KEY_ENC)
-            } else {
-                prefs[Keys.DEEPGRAM_KEY_ENC] = KeystoreCipher.encrypt(trimmed)
-            }
-
-            suspend fun saveSonioxApiKey(rawKey: String) {
-                val trimmed = rawKey.trim()
-                context.liveBilingualDataStore.edit { prefs ->
-                    if (trimmed.isEmpty()) prefs.remove(Keys.SONIOX_KEY_ENC)
-                    else prefs[Keys.SONIOX_KEY_ENC] = KeystoreCipher.encrypt(trimmed)
-                }
-            }
+            if (trimmed.isEmpty()) prefs.remove(key)
+            else prefs[key] = KeystoreCipher.encrypt(trimmed)
         }
     }
 
@@ -159,9 +132,7 @@ class PreferencesStore(private val context: Context) {
     }
 
     suspend fun setCaptionBgAlpha(percent: Int) {
-        context.liveBilingualDataStore.edit {
-            it[Keys.CAPTION_BG_ALPHA] = percent.coerceIn(55, 100)
-        }
+        context.liveBilingualDataStore.edit { it[Keys.CAPTION_BG_ALPHA] = percent.coerceIn(55, 100) }
     }
 
     suspend fun setClickThroughLocked(locked: Boolean) {

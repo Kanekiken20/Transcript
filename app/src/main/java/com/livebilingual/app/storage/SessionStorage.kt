@@ -130,41 +130,42 @@ class SessionStorage(
             } else {
                 it
             }
-
-            @Synchronized
-            fun updateSpeakerNames(sessionId: String, speakerNames: Map<String, String>): SessionMeta? {
-                val list = listSessions()
-                var target: SessionMeta? = null
-                val normalized = speakerNames.mapValues { it.value.trim() }.filterValues(String::isNotEmpty)
-                val updated = list.map {
-                    if (it.id == sessionId) it.copy(speakerNames = normalized).also { target = it } else it
-                }
-                if (target != null) writeIndex(updated)
-                return target
-            }
-
-            @Synchronized
-            fun updateSegmentSpeakers(sessionId: String, speakerAssignments: Map<Int, String>): Boolean {
-                val meta = listSessions().find { it.id == sessionId } ?: return false
-                val file = File(rootDir, meta.filename)
-                if (!file.exists()) return false
-                val segments = parseJsonl(file.readText(Charsets.UTF_8))
-                val updated = segments.mapIndexed { index, segment ->
-                    segment.copy(speakerId = speakerAssignments[index] ?: segment.speakerId)
-                }
-                val tmp = File(file.parentFile, "${file.name}.tmp")
-                tmp.writeText(updated.joinToString(separator = "\n", postfix = if (updated.isEmpty()) "" else "\n") {
-                    segmentToJsonLine(it)
-                }, Charsets.UTF_8)
-                if (!tmp.renameTo(file)) {
-                    tmp.delete()
-                    return false
-                }
-                return true
-            }
         }
         if (target != null) writeIndex(updated)
         return target
+    }
+
+    @Synchronized
+    fun updateSpeakerNames(sessionId: String, speakerNames: Map<String, String>): SessionMeta? {
+        val list = listSessions()
+        var target: SessionMeta? = null
+        val normalized = speakerNames.mapValues { it.value.trim() }.filterValues(String::isNotEmpty)
+        val updated = list.map {
+            if (it.id == sessionId) it.copy(speakerNames = normalized).also { target = it } else it
+        }
+        if (target != null) writeIndex(updated)
+        return target
+    }
+
+    @Synchronized
+    fun updateSegmentSpeakers(sessionId: String, speakerAssignments: Map<Int, String>): Boolean {
+        val meta = listSessions().find { it.id == sessionId } ?: return false
+        val file = File(rootDir, meta.filename)
+        if (!file.exists()) return false
+        val segments = parseJsonl(file.readText(Charsets.UTF_8))
+        val updated = segments.mapIndexed { index, segment ->
+            segment.copy(speakerId = speakerAssignments[index] ?: segment.speakerId)
+        }
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val content = updated.joinToString(separator = "\n", postfix = if (updated.isEmpty()) "" else "\n") {
+            segmentToJsonLine(it)
+        }
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            tmp.delete()
+            return false
+        }
+        return true
     }
 
     @Synchronized
