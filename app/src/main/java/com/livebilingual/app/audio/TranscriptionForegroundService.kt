@@ -66,10 +66,9 @@ class TranscriptionForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        prefsStore = PreferencesStore(applicationContext)
-        sessionStorage = SessionStorage(applicationContext.filesDir) {
-            prefsStore.allocateNextSessionNumber()
-        }
+        val studio = application as com.livebilingual.app.StudioApplication
+        prefsStore = studio.preferences
+        sessionStorage = studio.sessions
         audioManager = AudioCaptureManager(applicationContext)
         overlay = FloatingCaptionOverlay(
             context = applicationContext,
@@ -332,7 +331,7 @@ class TranscriptionForegroundService : Service() {
                             TranscriptionRuntime.state.value.interimText
                         )
                         if (lingering.isNotEmpty()) {
-                            commitFinalLine(lingering)
+                            commitFinalLine(lingering, TranscriptionRuntime.state.value.interimSpeakerId)
                         }
                         activeSessionId?.let { id ->
                             withContext(Dispatchers.IO) {

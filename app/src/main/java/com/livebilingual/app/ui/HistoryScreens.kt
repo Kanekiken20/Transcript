@@ -67,10 +67,7 @@ fun HistoryListScreen(
 ) {
     var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     val filtered = remember(query, sessions) {
-        sessions.filter { meta ->
-            listOf(meta.label, meta.previewText, meta.summaryMarkdown.orEmpty(), meta.speakerNames.values.joinToString())
-                .any { it.contains(query.trim(), ignoreCase = true) }
-        }
+        sessions.filter { it.matchesLibraryQuery(query) }
     }
     val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 

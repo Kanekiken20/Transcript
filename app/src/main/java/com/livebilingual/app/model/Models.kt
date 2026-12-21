@@ -63,6 +63,14 @@ data class SessionMeta(
     val summaryMarkdown: String? = null,
     val speakerNames: Map<String, String> = emptyMap()
 ) {
+    fun matchesLibraryQuery(query: String): Boolean {
+        val term = query.trim()
+        return term.isEmpty() || label.contains(term, ignoreCase = true) ||
+            previewText.contains(term, ignoreCase = true) ||
+            summaryMarkdown.orEmpty().contains(term, ignoreCase = true) ||
+            speakerNames.values.any { it.contains(term, ignoreCase = true) }
+    }
+
     fun resolveSpeakerLabel(speakerId: String?): String? =
         speakerId?.let { speakerNames[it]?.takeIf(String::isNotBlank) ?: "Speaker $it" }
 }

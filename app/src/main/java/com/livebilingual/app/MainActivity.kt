@@ -116,10 +116,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        prefsStore = PreferencesStore(applicationContext)
-        sessionStorage = SessionStorage(applicationContext.filesDir) {
-            prefsStore.allocateNextSessionNumber()
-        }
+        val studio = application as StudioApplication
+        prefsStore = studio.preferences
+        sessionStorage = studio.sessions
 
         setContent {
             val prefs by prefsStore.preferencesFlow.collectAsState(initial = AppPreferences())
