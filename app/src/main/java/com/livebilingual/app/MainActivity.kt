@@ -18,6 +18,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -98,7 +102,7 @@ class MainActivity : ComponentActivity() {
         pendingExportRecord = null
         if (uri != null && record != null) {
             runCatching {
-                contentResolver.openOutputStream(uri)?.use { out ->
+                checkNotNull(contentResolver.openOutputStream(uri)).use { out ->
                     out.write(SessionStorage.formatMarkdown(record).toByteArray(Charsets.UTF_8))
                 }
                 TranscriptionRuntime.postMessage("Exported ${record.meta.label}.md")
@@ -124,9 +128,9 @@ class MainActivity : ComponentActivity() {
             val snackbarHostState = remember { SnackbarHostState() }
 
             var route by remember { mutableStateOf<ScreenRoute>(ScreenRoute.Main) }
-            var selectedAudioMode by remember { mutableStateOf(AudioSourceMode.MIC) }
+            var selectedAudioMode by rememberSaveable { mutableStateOf(AudioSourceMode.MIC) }
             var showApiKeySheet by remember { mutableStateOf(false) }
-            var sessions by remember { mutableStateOf<List<SessionMeta>>(sessionStorage.listSessions()) }
+            var sessions by remember { mutableStateOf<List<SessionMeta>>(emptyList()) }
 
             LaunchedEffect(Unit) {
                 TranscriptionRuntime.snackbarMessages.collect { msg ->
@@ -134,8 +138,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(route, runtime.segments.size) {
-                sessions = sessionStorage.listSessions()
+            var deletion by remember { mutableStateOf<SessionMeta?>(null) }
+            LaunchedEffect(route) {
+                if (route == ScreenRoute.History) {
+                    sessions = withContext(Dispatchers.IO) { sessionStorage.listSessions() }
+                }
             }
 
             BackHandler(enabled = route != ScreenRoute.Main) {
@@ -146,6 +153,26 @@ class MainActivity : ComponentActivity() {
             }
 
             LiveBilingualTheme(themeMode = prefs.themeMode) {
+                deletion?.let { target ->
+                    AlertDialog(
+                        onDismissRequest = { deletion = null },
+                        title = { Text("Delete " + target.label + "?") },
+                        text = { Text("This removes the transcript and its summary from this phone.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                deletion = null
+                                scope.launch {
+                                    sessions = withContext(Dispatchers.IO) {
+                                        sessionStorage.deleteSession(target.id)
+                                        sessionStorage.listSessions()
+                                    }
+                                    route = ScreenRoute.History
+                                }
+                            }) { Text("Delete") }
+                        },
+                        dismissButton = { TextButton(onClick = { deletion = null }) { Text("Cancel") } }
+                    )
+                }
                 when (val currentRoute = route) {
                     ScreenRoute.Main -> {
                         MainScreen(
@@ -175,7 +202,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenHistory = {
-                                sessions = sessionStorage.listSessions()
                                 route = ScreenRoute.History
                             },
                             onOpenSettings = { route = ScreenRoute.Settings },
@@ -200,20 +226,21 @@ class MainActivity : ComponentActivity() {
                             sessions = sessions,
                             onSelectSession = { id -> route = ScreenRoute.SessionDetail(id) },
                             onDeleteSession = { id ->
-                                sessionStorage.deleteSession(id)
-                                sessions = sessionStorage.listSessions()
-                                TranscriptionRuntime.postMessage("Session deleted.")
+                                deletion = sessions.find { it.id == id && it.label != runtime.activeSessionLabel }
                             },
                             onBack = { route = ScreenRoute.Main }
                         )
                     }
 
                     is ScreenRoute.SessionDetail -> {
-                        val record = remember(currentRoute.sessionId, sessions) {
-                            sessionStorage.loadSession(currentRoute.sessionId)
+                        var loaded by remember(currentRoute.sessionId) { mutableStateOf<SessionRecord?>(null) }
+                        LaunchedEffect(currentRoute.sessionId, sessions) {
+                            loaded = withContext(Dispatchers.IO) { sessionStorage.loadSession(currentRoute.sessionId) }
+                            if (loaded == null) route = ScreenRoute.History
                         }
+                        val record = loaded
                         if (record == null) {
-                            route = ScreenRoute.History
+                            androidx.compose.material3.CircularProgressIndicator()
                         } else {
                             SessionDetailScreen(
                                 record = record,
@@ -283,11 +310,8 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
-                                onDelete = { id ->
-                                    sessionStorage.deleteSession(id)
-                                    sessions = sessionStorage.listSessions()
-                                    route = ScreenRoute.History
-                                    TranscriptionRuntime.postMessage("Session deleted.")
+                                onDelete = {
+                                    if (record.meta.label != runtime.activeSessionLabel) deletion = record.meta
                                 },
                                 onBack = { route = ScreenRoute.History }
                             )
@@ -358,8 +382,12 @@ class MainActivity : ComponentActivity() {
                                 if (geminiKey.isNotBlank()) prefsStore.saveGeminiApiKey(geminiKey)
                                 if (sonioxKey.isNotBlank()) prefsStore.saveSonioxApiKey(sonioxKey)
                                 if (deepgramKey.isNotBlank()) prefsStore.saveDeepgramApiKey(deepgramKey)
+                                prefsStore.setEnginePreference(when {
+                                    geminiKey.isNotBlank() -> com.livebilingual.app.model.EnginePreference.GEMINI_PRIMARY
+                                    sonioxKey.isNotBlank() -> com.livebilingual.app.model.EnginePreference.SONIOX_LIVE
+                                    else -> com.livebilingual.app.model.EnginePreference.DEEPGRAM_NOVA3
+                                })
                                 showApiKeySheet = false
-                                beginCaptureFlow(selectedAudioMode)
                             }
                         },
                         onDismiss = { showApiKeySheet = false }

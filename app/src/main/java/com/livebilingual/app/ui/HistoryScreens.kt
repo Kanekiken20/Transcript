@@ -65,12 +65,19 @@ fun HistoryListScreen(
     onDeleteSession: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    val filtered = remember(query, sessions) {
+        sessions.filter { meta ->
+            listOf(meta.label, meta.previewText, meta.summaryMarkdown.orEmpty(), meta.speakerNames.values.joinToString())
+                .any { it.contains(query.trim(), ignoreCase = true) }
+        }
+    }
     val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Session History") },
+                title = { Text("Library") },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -94,7 +101,7 @@ fun HistoryListScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Sessions with transcribed speech auto-save incrementally to device storage. Empty sessions are ignored.",
+                        text = "Your first transcript will appear here as soon as someone speaks.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -107,12 +114,21 @@ fun HistoryListScreen(
                     .padding(padding),
                 contentPadding = PaddingValues(vertical = 8.dp)
             ) {
-                items(sessions, key = { it.id }) { meta ->
+                item {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = query, onValueChange = { query = it },
+                        label = { Text("Search previews, speakers and summaries") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
+                    if (filtered.isEmpty()) Text("No matching sessions", Modifier.padding(20.dp))
+                }
+                items(filtered, key = { it.id }) { meta ->
                     val dismissState = rememberSwipeToDismissBoxState(
                         confirmValueChange = { value ->
                             if (value == SwipeToDismissBoxValue.EndToStart) {
                                 onDeleteSession(meta.id)
-                                true
+                                false
                             } else {
                                 false
                             }

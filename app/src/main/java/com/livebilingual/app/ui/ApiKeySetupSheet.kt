@@ -72,7 +72,7 @@ fun ApiKeySetupSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Set Up Live Transcription Key",
+                text = "Connect a provider",
                 style = MaterialTheme.typography.titleLarge
             )
             if (keystoreInvalidated) {
@@ -83,7 +83,7 @@ fun ApiKeySetupSheet(
                 )
             } else {
                 Text(
-                    text = "Keys are encrypted on-device with Android Keystore AES-GCM. Zero login or cloud account required.",
+                    text = "Add one API key. Your phone encrypts it locally. If you add more, another provider can take over if the connection fails.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -95,7 +95,7 @@ fun ApiKeySetupSheet(
                     geminiKey = it
                     geminiResult = null
                 },
-                label = { Text("Gemini API Key (Primary — Free Tier)") },
+                label = { Text("Gemini API Key") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
@@ -230,7 +230,7 @@ fun ApiKeySetupSheet(
                     .fillMaxWidth()
                     .heightIn(min = 50.dp)
             ) {
-                Text("Save Keys & Start Listening")
+                Text("Save and return")
             }
         }
     }

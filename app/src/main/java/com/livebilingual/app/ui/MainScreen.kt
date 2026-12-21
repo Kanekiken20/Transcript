@@ -1,5 +1,23 @@
 package com.livebilingual.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.livebilingual.app.R
 import android.animation.ValueAnimator
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
@@ -24,21 +42,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -103,214 +114,130 @@ fun MainScreen(
             .collect { lastVisible -> isNearBottom = itemCount <= 2 || lastVisible >= itemCount - 3 }
     }
 
+    var preview by rememberSaveable { mutableStateOf(false) }
+    var large by rememberSaveable { mutableStateOf(false) }
+    val ready = prefs.hasGeminiKey || prefs.hasDeepgramKey || prefs.hasSonioxKey
+    val mode = if (isActive) runtime.audioMode else selectedAudioMode
+    val colors = MaterialTheme.colorScheme
+    val lime = Color(0xFFC0F881)
+    val ink = Color(0xFF152822)
+    val shape = RoundedCornerShape(24.dp)
+    val caption = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = if (large) 26.sp else 19.sp,
+        lineHeight = if (large) 38.sp else 29.sp,
+        textDirection = TextDirection.Content
+    )
+    val empty = runtime.segments.isEmpty() && runtime.interimText.isBlank()
+    val demo = preview && !isActive && empty
+    BackHandler(demo) { preview = false }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "LiveBilingual",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (isActive) runtime.activeEngineLabel else prefs.enginePreference.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = onToggleFloatingCaptions,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            AppIcons.Captions,
-                            contentDescription = "Toggle Floating Captions",
-                            tint = if (prefs.floatingCaptionsEnabled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                    IconButton(onClick = onOpenHistory, modifier = Modifier.size(48.dp)) {
-                        Icon(AppIcons.History, contentDescription = "Session History")
-                    }
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
-                    }
-                }
-            )
+            Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_launcher_foreground), null,
+                    Modifier.size(44.dp).background(ink, RoundedCornerShape(15.dp)), tint = lime)
+                Text("LiveBilingual", Modifier.weight(1f).padding(start = 10.dp),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                IconButton(onClick = onOpenHistory) { Icon(AppIcons.History, "Session library") }
+                IconButton(onClick = onOpenSettings) { Icon(Icons.Default.Settings, "Settings") }
+            }
         },
         bottomBar = {
-            Surface(
-                tonalElevation = 2.dp,
-                shadowElevation = 4.dp
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        AudioLevelBars(
-                            level = if (isActive) runtime.audioLevel else 0f,
-                            active = isActive
-                        )
-                        Column {
-                            Text(
-                                text = BidiHelper.formatDurationClock(runtime.elapsedMs),
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            )
-                            Text(
-                                text = runtime.statusMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (runtime.connectionState == ConnectionState.ERROR) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onToggleFloatingCaptions) {
+                        Icon(AppIcons.Captions, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text(if (prefs.floatingCaptionsEnabled) "Captions on" else "Float captions")
                     }
-
-                    ExtendedFloatingActionButton(
-                        onClick = { if (isActive) onStopListening() else onStartListening() },
-                        containerColor = if (isActive) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                        contentColor = if (isActive) {
-                            MaterialTheme.colorScheme.onError
-                        } else {
-                            MaterialTheme.colorScheme.onPrimary
-                        },
-                        modifier = Modifier.heightIn(min = 52.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isActive) {
-                                AppIcons.Stop
-                            } else if (selectedAudioMode == AudioSourceMode.DEVICE_AUDIO) {
-                                AppIcons.Speaker
-                            } else {
-                                AppIcons.Mic
-                            },
-                            contentDescription = null
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (isActive) "Stop Listening" else "Start Listening")
-                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { large = !large }) { Text(if (large) "Smaller text" else "Larger text") }
+                }
+                Button(onClick = {
+                    preview = false
+                    if (isActive) onStopListening() else onStartListening()
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp), shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isActive) colors.error else lime,
+                        contentColor = if (isActive) colors.onError else ink
+                    )) {
+                    Box(Modifier.size(15.dp).background(LocalContentColor.current,
+                        RoundedCornerShape(if (isActive) 3.dp else 10.dp)))
+                    Spacer(Modifier.width(12.dp))
+                    Text(when {
+                        isActive -> "Stop transcription"
+                        !ready -> "Set up transcription"
+                        else -> "Start transcription"
+                    }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                SegmentedButton(
-                    selected = selectedAudioMode == AudioSourceMode.MIC,
-                    onClick = { onSelectAudioMode(AudioSourceMode.MIC) },
-                    enabled = !isActive,
-                    shape = SegmentedButtonDefaults.itemShape(0, 2)
-                ) {
-                    Text("Mic Mode")
-                }
-                SegmentedButton(
-                    selected = selectedAudioMode == AudioSourceMode.DEVICE_AUDIO,
-                    onClick = { onSelectAudioMode(AudioSourceMode.DEVICE_AUDIO) },
-                    enabled = !isActive,
-                    shape = SegmentedButtonDefaults.itemShape(1, 2)
-                ) {
-                    Text("Device Audio")
-                }
-            }
-
+        Column(Modifier.fillMaxSize().padding(padding)) {
             if (prefs.clickThroughLocked && prefs.floatingCaptionsEnabled) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.secondaryContainer)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Floating captions click-through locked",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = onUnlockClickThrough,
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Icon(AppIcons.Unlock, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Unlock Captions")
+                TextButton(onClick = onUnlockClickThrough) { Text("Unlock floating captions") }
+            }
+            runtime.warningBanner?.let { Text(it, Modifier.padding(horizontal = 20.dp), color = colors.error) }
+            if (isActive || !empty) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).background(ink, shape).padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AudioLevelBars(runtime.audioLevel, isActive)
+                    Column(Modifier.weight(1f)) {
+                        Text(runtime.statusMessage, color = lime, style = MaterialTheme.typography.labelLarge)
+                        Text(runtime.activeEngineLabel, color = Color.White, style = MaterialTheme.typography.bodySmall)
                     }
+                    Text(BidiHelper.formatDurationClock(runtime.elapsedMs), color = Color.White, fontFamily = FontFamily.Monospace)
                 }
             }
-
-            runtime.warningBanner?.let { warning ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.error.copy(alpha = 0.14f))
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text = warning,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-
-            if (runtime.segments.isEmpty() && runtime.interimText.isBlank()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(28.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = if (isActive) "Listening for speech…" else "Ready to transcribe",
-                            style = MaterialTheme.typography.headlineSmall
-                        )
-                        Text(
-                            text = "Real-time English & Egyptian Arabic (ar-EG) verbatim captions. Mixed sentences keep their original script and reading order.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+            if (empty) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (!isActive) {
+                        Column(Modifier.fillMaxWidth().background(ink, shape).padding(22.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("STUDIO", color = lime, letterSpacing = 2.sp, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.weight(1f))
+                                Text(if (ready) prefs.enginePreference.label else "Setup needed", color = Color.White, fontSize = 13.sp)
+                            }
+                            Text("Live transcript", fontSize = 32.sp, letterSpacing = (-1).sp,
+                                fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("English   /   عربي مصري", color = Color(0xFFD6E9DE), fontSize = 17.sp)
+                            Waveform(lime, mode)
+                        }
+                        Text("Audio source", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Row(Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(18.dp)).padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AudioSourceMode.entries.forEach { source ->
+                                val selected = source == mode
+                                Box(Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
+                                    .background(if (selected) colors.onBackground else Color.Transparent)
+                                    .selectable(selected, role = Role.RadioButton) { onSelectAudioMode(source) }
+                                    .heightIn(min = 50.dp), contentAlignment = Alignment.Center) {
+                                    Text(if (source == AudioSourceMode.MIC) "Microphone" else "Device audio",
+                                        color = if (selected) colors.background else colors.onSurfaceVariant,
+                                        fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                }
+                            }
+                        }
+                        Text(if (mode == AudioSourceMode.MIC) "Pick up voices around you. Audio streams to your configured providers."
+                            else "Capture sound from apps that allow sharing. Audio streams to your configured providers.",
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        if (runtime.connectionState == ConnectionState.ERROR) Text(runtime.statusMessage, color = colors.error)
+                        if (!ready) Text("Connect one provider with an API key to start.", fontWeight = FontWeight.Medium)
+                        TextButton(onClick = { preview = !preview }) { Text(if (demo) "Close preview" else "Preview bilingual captions") }
+                    } else {
+                        Text("Listening for speech…", style = caption)
+                    }
+                    if (demo) {
+                        Column(Modifier.fillMaxWidth().background(colors.surfaceVariant, shape).padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text("Sample  ·  No audio captured", color = colors.primary, fontWeight = FontWeight.Bold)
+                            Text("هنراجع الـ design بكرة؟", Modifier.fillMaxWidth(), style = caption)
+                            Text("Yes, at ten. تمام كده؟", Modifier.fillMaxWidth(), style = caption)
+                        }
                     }
                 }
             } else {
@@ -342,7 +269,7 @@ fun MainScreen(
                                 }
                                 Text(
                                     text = seg.text,
-                                    style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+                                    style = caption,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
@@ -370,7 +297,7 @@ fun MainScreen(
                                     }
                                     Text(
                                         text = runtime.interimText,
-                                        style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+                                        style = caption,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -436,6 +363,21 @@ private fun AudioLevelBars(level: Float, active: Boolean) {
                         else MaterialTheme.colorScheme.outline
                     )
             )
+        }
+    }
+}
+
+@Composable
+private fun Waveform(color: Color, mode: AudioSourceMode) {
+    Canvas(Modifier.fillMaxWidth().height(72.dp)) {
+        val step = size.width / 54
+        repeat(54) { i ->
+            val x = (i + .5f) * step
+            val phase = if (mode == AudioSourceMode.MIC) i else 53 - i
+            val envelope = kotlin.math.sin(phase * .19).toFloat()
+            val h = size.height * (.035f + envelope * envelope * (.13f + (phase * 17 % 13) / 41f))
+            drawLine(color.copy(alpha = .44f + h / size.height),
+                Offset(x, center.y - h), Offset(x, center.y + h), step * .60f, StrokeCap.Round)
         }
     }
 }
