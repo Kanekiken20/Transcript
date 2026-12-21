@@ -154,18 +154,22 @@ class MainActivity : ComponentActivity() {
 
             LiveBilingualTheme(themeMode = prefs.themeMode) {
                 deletion?.let { target ->
+                    val current = target.label == runtime.activeSessionLabel
+                    val inUse = current && runtime.connectionState != com.livebilingual.app.model.ConnectionState.IDLE
                     AlertDialog(
                         onDismissRequest = { deletion = null },
-                        title = { Text("Delete " + target.label + "?") },
-                        text = { Text("This removes the transcript and its summary from this phone.") },
+                        title = { Text(if (inUse) "Session in progress" else "Delete " + target.label + "?") },
+                        text = { Text(if (inUse) "Stop transcription before deleting this session."
+                            else "This removes the transcript and its summary from this phone.") },
                         confirmButton = {
-                            TextButton(onClick = {
+                            if (!inUse) TextButton(onClick = {
                                 deletion = null
                                 scope.launch {
                                     sessions = withContext(Dispatchers.IO) {
                                         sessionStorage.deleteSession(target.id)
                                         sessionStorage.listSessions()
                                     }
+                                    if (current) TranscriptionRuntime.update { com.livebilingual.app.model.LiveRuntimeState() }
                                     route = ScreenRoute.History
                                 }
                             }) { Text("Delete") }
@@ -215,6 +219,9 @@ class MainActivity : ComponentActivity() {
                             onStopListening = {
                                 startService(TranscriptionForegroundService.stopIntent(this))
                             },
+                            onNewSession = {
+                                TranscriptionRuntime.update { com.livebilingual.app.model.LiveRuntimeState() }
+                            },
                             onRenameSpeaker = { id, name ->
                                 startService(TranscriptionForegroundService.renameSpeakerIntent(this, id, name))
                             }
@@ -226,7 +233,7 @@ class MainActivity : ComponentActivity() {
                             sessions = sessions,
                             onSelectSession = { id -> route = ScreenRoute.SessionDetail(id) },
                             onDeleteSession = { id ->
-                                deletion = sessions.find { it.id == id && it.label != runtime.activeSessionLabel }
+                                deletion = sessions.find { it.id == id }
                             },
                             onBack = { route = ScreenRoute.Main }
                         )
@@ -311,7 +318,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onDelete = {
-                                    if (record.meta.label != runtime.activeSessionLabel) deletion = record.meta
+                                    deletion = record.meta
                                 },
                                 onBack = { route = ScreenRoute.History }
                             )

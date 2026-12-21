@@ -87,6 +87,7 @@ fun MainScreen(
     onOpenSettings: () -> Unit,
     onStartListening: () -> Unit,
     onStopListening: () -> Unit,
+    onNewSession: () -> Unit,
     onRenameSpeaker: (String, String) -> Unit = { _, _ -> }
 ) {
     val isActive = runtime.connectionState == ConnectionState.LISTENING ||
@@ -157,7 +158,11 @@ fun MainScreen(
                 }
                 Button(onClick = {
                     preview = false
-                    if (isActive) onStopListening() else onStartListening()
+                    when {
+                        isActive -> onStopListening()
+                        !empty -> onNewSession()
+                        else -> onStartListening()
+                    }
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp), shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isActive) colors.error else lime,
@@ -168,6 +173,7 @@ fun MainScreen(
                     Spacer(Modifier.width(12.dp))
                     Text(when {
                         isActive -> "Stop transcription"
+                        !empty -> "New session"
                         !ready -> "Set up transcription"
                         else -> "Start transcription"
                     }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -185,7 +191,8 @@ fun MainScreen(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     AudioLevelBars(runtime.audioLevel, isActive)
                     Column(Modifier.weight(1f)) {
-                        Text(runtime.statusMessage, color = lime, style = MaterialTheme.typography.labelLarge)
+                        Text(if (runtime.connectionState == ConnectionState.IDLE) "Session complete" else runtime.statusMessage,
+                            color = lime, style = MaterialTheme.typography.labelLarge)
                         Text(runtime.activeEngineLabel, color = Color.White, style = MaterialTheme.typography.bodySmall)
                     }
                     Text(BidiHelper.formatDurationClock(runtime.elapsedMs), color = Color.White, fontFamily = FontFamily.Monospace)
@@ -359,7 +366,7 @@ private fun AudioLevelBars(level: Float, active: Boolean) {
                     .height(if (animatorsEnabled) heightDp else targetDp)
                     .clip(RoundedCornerShape(2.dp))
                     .background(
-                        if (active) MaterialTheme.colorScheme.primary
+                        if (active) Color(0xFFC0F881)
                         else MaterialTheme.colorScheme.outline
                     )
             )
