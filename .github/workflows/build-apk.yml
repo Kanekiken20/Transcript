@@ -1,4 +1,4 @@
-name: Build LiveBilingual APK
+name: Android CI
 
 on:
   push:
@@ -49,6 +49,6 @@ jobs:
         run: |
           gh release delete latest --yes 2>/dev/null || true
           gh release create latest LiveBilingual-arm64-v8a.apk \
-            --title "LiveBilingual Android APK (Latest)" \
-            --notes "Direct arm64-v8a APK built automatically by GitHub Actions." \
+            --title "Transcript / LiveBilingual Android APK (Latest)" \
+            --notes "Direct arm64-v8a APK built and unit-tested automatically by Android CI." \
             --latest
