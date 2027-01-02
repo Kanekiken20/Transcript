@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 class AudioCaptureManager(private val context: Context) {
@@ -29,6 +30,7 @@ class AudioCaptureManager(private val context: Context) {
         mode: AudioSourceMode,
         preferBuiltInMic: Boolean,
         mediaProjection: MediaProjection?,
+        stopRequested: AtomicBoolean = AtomicBoolean(false),
         onAudioLevel: (Float) -> Unit,
         onWarning: (String?) -> Unit
     ): Flow<ByteArray> = flow {
@@ -112,7 +114,7 @@ class AudioCaptureManager(private val context: Context) {
 
         try {
             record.startRecording()
-            while (currentCoroutineContext().isActive) {
+            while (currentCoroutineContext().isActive && !stopRequested.get()) {
                 val now = System.currentTimeMillis()
                 if (now - lastWakeRenewAt >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                     wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
@@ -120,7 +122,7 @@ class AudioCaptureManager(private val context: Context) {
                 }
 
                 var filled = 0
-                while (filled < CHUNK_100MS_BYTES && currentCoroutineContext().isActive) {
+                while (filled < CHUNK_100MS_BYTES && currentCoroutineContext().isActive && !stopRequested.get()) {
                     val read = record.read(chunkBuffer, filled, CHUNK_100MS_BYTES - filled)
                     if (read <= 0) {
                         if (read < 0) {
@@ -131,11 +133,18 @@ class AudioCaptureManager(private val context: Context) {
                     filled += read
                 }
 
-                if (filled == CHUNK_100MS_BYTES) {
-                    val level = computeRmsLevelPcm16Le(chunkBuffer)
+                // Emit complete 100ms chunks, or any partial tail on graceful stop (even byte count for PCM16)
+                val usableBytes = filled and 1.inv()
+                if (usableBytes > 0 && (filled == CHUNK_100MS_BYTES || stopRequested.get())) {
+                    val payload = if (usableBytes == CHUNK_100MS_BYTES) {
+                        chunkBuffer.copyOf()
+                    } else {
+                        chunkBuffer.copyOf(usableBytes)
+                    }
+                    val level = computeRmsLevelPcm16Le(payload)
                     onAudioLevel(level)
 
-                    if (isAllZeroPcm(chunkBuffer)) {
+                    if (isAllZeroPcm(payload)) {
                         consecutiveZeroMs += 100L
                         if (consecutiveZeroMs >= BLOCKED_ZERO_THRESHOLD_MS && !blockedWarningRaised) {
                             blockedWarningRaised = true
@@ -155,7 +164,7 @@ class AudioCaptureManager(private val context: Context) {
                         }
                     }
 
-                    emit(chunkBuffer.copyOf())
+                    emit(payload)
                 }
             }
         } finally {

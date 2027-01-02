@@ -26,6 +26,7 @@ import com.livebilingual.app.overlay.FloatingCaptionOverlay
 import com.livebilingual.app.storage.SessionStorage
 import com.livebilingual.app.transcription.FailoverTranscriptionClient
 import com.livebilingual.app.transcription.WsParsers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,8 +39,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class TranscriptionForegroundService : Service() {
 
@@ -51,8 +55,11 @@ class TranscriptionForegroundService : Service() {
     private lateinit var overlay: FloatingCaptionOverlay
 
     private var activeJob: Job? = null
+    private var stopJob: Job? = null
     private var timerJob: Job? = null
     private var prefsWatchJob: Job? = null
+    private var stopCaptureSignal: AtomicBoolean? = null
+    private val runGeneration = AtomicLong(0L)
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
 
@@ -185,9 +192,16 @@ class TranscriptionForegroundService : Service() {
     }
 
     private fun startCapturePipeline(mode: AudioSourceMode) {
+        val generation = runGeneration.incrementAndGet()
+        stopJob?.cancel()
+        stopJob = null
+        stopCaptureSignal?.set(true)
         activeJob?.cancel()
         timerJob?.cancel()
         prefsWatchJob?.cancel()
+
+        val stopSignal = AtomicBoolean(false)
+        stopCaptureSignal = stopSignal
 
         activeJob = serviceScope.launch {
             captureMutex.withLock {
@@ -239,10 +253,17 @@ class TranscriptionForegroundService : Service() {
                     deepgramApiKey = deepgramKey,
                     sonioxApiKey = sonioxKey,
                     rawVerbatimMode = prefs.rawVerbatimMode,
-                    geminiBilingualLock = prefs.geminiBilingualLock
+                    geminiBilingualLock = prefs.geminiBilingualLock,
+                    sonioxRegion = prefs.sonioxRegion,
+                    tinyAsrLanguage = prefs.tinyAsrLanguage,
+                    context = applicationContext,
+                    initialTinyAsrLanguageProvider = { prefsStore.getTinyAsrLastDetectedLanguage() },
+                    onTinyAsrConfidentLanguage = { lang -> prefsStore.setTinyAsrLastDetectedLanguage(lang) },
+                    onSonioxRegionResolved = { resolved -> prefsStore.setSonioxRegion(resolved) }
                 )
 
                 TranscriptionRuntime.resetForNewRun(mode, client.engineName)
+                updateNotification()
                 if (prefs.floatingCaptionsEnabled) {
                     overlay.show(prefs.captionBgAlphaPercent, prefs.clickThroughLocked)
                     syncOverlayLines()
@@ -253,6 +274,7 @@ class TranscriptionForegroundService : Service() {
                         mode = mode,
                         preferBuiltInMic = prefs.preferBuiltInMic,
                         mediaProjection = mediaProjection,
+                        stopRequested = stopSignal,
                         onAudioLevel = { level ->
                             TranscriptionRuntime.update { it.copy(audioLevel = level) }
                         },
@@ -298,6 +320,13 @@ class TranscriptionForegroundService : Service() {
                                 }
                             }
 
+                            is TranscriptEvent.ClearInterim -> {
+                                TranscriptionRuntime.update {
+                                    it.copy(interimText = "", interimSpeakerId = null)
+                                }
+                                syncOverlayLines()
+                            }
+
                             is TranscriptEvent.Final -> {
                                 commitFinalLine(event.text, event.speakerId)
                                 syncOverlayLines()
@@ -314,6 +343,8 @@ class TranscriptionForegroundService : Service() {
                             }
                         }
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (t: Throwable) {
                     val msg = t.message ?: "Live capture interrupted."
                     TranscriptionRuntime.update {
@@ -338,7 +369,29 @@ class TranscriptionForegroundService : Service() {
                                 sessionStorage.updateDuration(id, System.currentTimeMillis() - sessionStartedAtMs)
                             }
                         }
-                        updateNotification()
+                        if (runGeneration.get() == generation && stopJob?.isActive != true) {
+                            withContext(Dispatchers.Main) {
+                                overlay.remove()
+                                releaseMediaProjection()
+                                TranscriptionRuntime.update {
+                                    it.copy(
+                                        audioLevel = 0f,
+                                        interimText = "",
+                                        interimSpeakerId = null,
+                                        floatingOverlayActive = false,
+                                        connectionState = if (it.connectionState == ConnectionState.ERROR) {
+                                            ConnectionState.ERROR
+                                        } else {
+                                            ConnectionState.IDLE
+                                        }
+                                    )
+                                }
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf()
+                            }
+                        } else {
+                            updateNotification()
+                        }
                     }
                 }
             }
@@ -399,20 +452,43 @@ class TranscriptionForegroundService : Service() {
     }
 
     private fun stopTranscriptionAndSelf() {
+        if (stopJob?.isActive == true) return
+        val generationAtStop = runGeneration.get()
         val captureJob = activeJob
-        captureJob?.cancel()
+        val signal = stopCaptureSignal
+        signal?.set(true)
         timerJob?.cancel()
         prefsWatchJob?.cancel()
         overlay.remove()
-        releaseMediaProjection()
-        serviceScope.launch(Dispatchers.Main) {
-            captureJob?.join()
+
+        stopJob = serviceScope.launch(Dispatchers.Main) {
+            if (captureJob != null && captureJob.isActive) {
+                TranscriptionRuntime.update {
+                    it.copy(
+                        statusMessage = "Finishing final words…",
+                        audioLevel = 0f,
+                        floatingOverlayActive = false
+                    )
+                }
+                val finishedCleanly = withTimeoutOrNull(GRACEFUL_STOP_TIMEOUT_MS) {
+                    captureJob.join()
+                    true
+                } ?: false
+                if (!finishedCleanly) {
+                    captureJob.cancelAndJoin()
+                }
+            }
+            if (runGeneration.get() != generationAtStop) {
+                return@launch
+            }
+            releaseMediaProjection()
             TranscriptionRuntime.update {
                 it.copy(
                     connectionState = ConnectionState.IDLE,
                     statusMessage = "Ready",
                     audioLevel = 0f,
                     interimText = "",
+                    interimSpeakerId = null,
                     warningBanner = null,
                     floatingOverlayActive = false
                 )
@@ -504,6 +580,7 @@ class TranscriptionForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "livebilingual_capture_channel"
         const val NOTIFICATION_ID = 1001
+        private const val GRACEFUL_STOP_TIMEOUT_MS = 3_800L
 
         const val ACTION_START = "com.livebilingual.app.action.START"
         const val ACTION_STOP = "com.livebilingual.app.action.STOP"

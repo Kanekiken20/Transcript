@@ -10,7 +10,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.EnginePreference
+import com.livebilingual.app.model.SonioxRegion
 import com.livebilingual.app.model.ThemeMode
+import com.livebilingual.app.model.TinyAsrLanguage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -25,11 +27,14 @@ class PreferencesStore(private val context: Context) {
         val GEMINI_KEY_ENC = stringPreferencesKey("gemini_api_key_enc")
         val DEEPGRAM_KEY_ENC = stringPreferencesKey("deepgram_api_key_enc")
         val SONIOX_KEY_ENC = stringPreferencesKey("soniox_api_key_enc")
+        val SONIOX_REGION = stringPreferencesKey("soniox_region")
         val RAW_VERBATIM_MODE = booleanPreferencesKey("raw_verbatim_mode")
         val GEMINI_BILINGUAL_LOCK = booleanPreferencesKey("gemini_bilingual_lock")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val PREFER_BUILTIN_MIC = booleanPreferencesKey("prefer_builtin_mic")
         val ENGINE_PREFERENCE = stringPreferencesKey("engine_preference")
+        val TINY_ASR_LANGUAGE = stringPreferencesKey("tiny_asr_language")
+        val TINY_ASR_LAST_LANG = stringPreferencesKey("tiny_asr_last_lang")
         val CAPTION_BG_ALPHA = intPreferencesKey("caption_bg_alpha")
         val CLICK_THROUGH_LOCKED = booleanPreferencesKey("click_through_locked")
         val FLOATING_CAPTIONS_ENABLED = booleanPreferencesKey("floating_captions_enabled")
@@ -52,6 +57,8 @@ class PreferencesStore(private val context: Context) {
                     prefs[Keys.ENGINE_PREFERENCE] ?: EnginePreference.GEMINI_PRIMARY.name
                 )
             }.getOrDefault(EnginePreference.GEMINI_PRIMARY),
+            tinyAsrLanguage = TinyAsrLanguage.fromStored(prefs[Keys.TINY_ASR_LANGUAGE]),
+            sonioxRegion = SonioxRegion.fromStored(prefs[Keys.SONIOX_REGION]),
             rawVerbatimMode = prefs[Keys.RAW_VERBATIM_MODE] ?: true,
             geminiBilingualLock = prefs[Keys.GEMINI_BILINGUAL_LOCK] ?: true,
             captionBgAlphaPercent = (prefs[Keys.CAPTION_BG_ALPHA] ?: 84).coerceIn(55, 100),
@@ -69,6 +76,16 @@ class PreferencesStore(private val context: Context) {
     suspend fun getDeepgramApiKey(): String? = decryptKey(Keys.DEEPGRAM_KEY_ENC)
 
     suspend fun getSonioxApiKey(): String? = decryptKey(Keys.SONIOX_KEY_ENC)
+
+    suspend fun getTinyAsrLastDetectedLanguage(): String? =
+        context.liveBilingualDataStore.data.first()[Keys.TINY_ASR_LAST_LANG]
+            ?.takeIf(String::isNotBlank)
+
+    suspend fun setTinyAsrLastDetectedLanguage(langCode: String) {
+        val clean = langCode.trim()
+        if (clean.isEmpty()) return
+        context.liveBilingualDataStore.edit { it[Keys.TINY_ASR_LAST_LANG] = clean }
+    }
 
     private suspend fun decryptKey(key: Preferences.Key<String>): String? {
         val encrypted = context.liveBilingualDataStore.data.first()[key]
@@ -91,7 +108,8 @@ class PreferencesStore(private val context: Context) {
     }
 
     suspend fun saveSonioxApiKey(rawKey: String) {
-        saveEncryptedKey(Keys.SONIOX_KEY_ENC, rawKey)
+        val cleaned = rawKey.trim().removePrefix("Bearer ").removePrefix("bearer ").trim()
+        saveEncryptedKey(Keys.SONIOX_KEY_ENC, cleaned)
     }
 
     private suspend fun saveEncryptedKey(key: Preferences.Key<String>, rawKey: String) {
@@ -129,6 +147,14 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setEnginePreference(pref: EnginePreference) {
         context.liveBilingualDataStore.edit { it[Keys.ENGINE_PREFERENCE] = pref.name }
+    }
+
+    suspend fun setTinyAsrLanguage(language: TinyAsrLanguage) {
+        context.liveBilingualDataStore.edit { it[Keys.TINY_ASR_LANGUAGE] = language.name }
+    }
+
+    suspend fun setSonioxRegion(region: SonioxRegion) {
+        context.liveBilingualDataStore.edit { it[Keys.SONIOX_REGION] = region.name }
     }
 
     suspend fun setCaptionBgAlpha(percent: Int) {

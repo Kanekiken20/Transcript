@@ -8,7 +8,42 @@ enum class AudioSourceMode {
 enum class EnginePreference(val label: String) {
     GEMINI_PRIMARY("Gemini Live"),
     SONIOX_LIVE("Soniox Live"),
-    DEEPGRAM_NOVA3("Deepgram Nova-3")
+    DEEPGRAM_NOVA3("Deepgram Nova-3"),
+    TINYASR_LOCAL("TinyASR Local")
+}
+
+enum class TinyAsrLanguage(val code: String, val label: String, val shortLabel: String) {
+    AUTO("auto", "Auto (EN + Egyptian AR)", "Auto EN+AR"),
+    ENGLISH("en-US", "English", "English"),
+    ARABIC_EGYPTIAN("ar-EG", "Arabic (Egyptian)", "Egyptian AR"),
+    ARABIC("ar", "Arabic (Standard)", "Standard AR");
+
+    companion object {
+        fun fromStored(value: String?): TinyAsrLanguage {
+            if (value.isNullOrBlank()) return AUTO
+            return entries.firstOrNull { it.name == value || it.code.equals(value, ignoreCase = true) } ?: AUTO
+        }
+    }
+}
+
+enum class SonioxRegion(val label: String, val wsUrl: String?) {
+    AUTO("Auto", null),
+    US("US", "wss://stt-rt.soniox.com/transcribe-websocket"),
+    EU("EU", "wss://stt-rt.eu.soniox.com/transcribe-websocket"),
+    JP("JP", "wss://stt-rt.jp.soniox.com/transcribe-websocket"),
+    IN("IN", "wss://stt-rt.in.soniox.com/transcribe-websocket");
+
+    fun orderedEndpoints(): List<SonioxRegion> = when (this) {
+        AUTO -> listOf(US, EU, JP, IN)
+        else -> listOf(this) + listOf(US, EU, JP, IN).filter { it != this }
+    }
+
+    companion object {
+        fun fromStored(value: String?): SonioxRegion {
+            if (value.isNullOrBlank()) return AUTO
+            return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: AUTO
+        }
+    }
 }
 
 enum class ConnectionState {
@@ -38,6 +73,7 @@ sealed interface TranscriptEvent {
     data class Partial(val text: String, val speakerId: String? = null) : TranscriptEvent
     data class Final(val text: String, val speakerId: String? = null) : TranscriptEvent
     data object FlushInterim : TranscriptEvent
+    data object ClearInterim : TranscriptEvent
     data class Status(
         val state: ConnectionState,
         val message: String,
@@ -84,6 +120,8 @@ data class AppPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val preferBuiltInMic: Boolean = true,
     val enginePreference: EnginePreference = EnginePreference.GEMINI_PRIMARY,
+    val tinyAsrLanguage: TinyAsrLanguage = TinyAsrLanguage.AUTO,
+    val sonioxRegion: SonioxRegion = SonioxRegion.AUTO,
     val rawVerbatimMode: Boolean = true,
     val geminiBilingualLock: Boolean = true,
     val captionBgAlphaPercent: Int = 84,
@@ -93,7 +131,21 @@ data class AppPreferences(
     val hasDeepgramKey: Boolean = false,
     val hasSonioxKey: Boolean = false,
     val keystoreInvalidated: Boolean = false
-)
+) {
+    val hasAnyCloudKey: Boolean
+        get() = hasGeminiKey || hasDeepgramKey || hasSonioxKey
+
+    val isSelectedEngineConfigured: Boolean
+        get() = when (enginePreference) {
+            EnginePreference.TINYASR_LOCAL -> true
+            EnginePreference.GEMINI_PRIMARY -> hasGeminiKey
+            EnginePreference.SONIOX_LIVE -> hasSonioxKey
+            EnginePreference.DEEPGRAM_NOVA3 -> hasDeepgramKey
+        }
+
+    val isReadyToTranscribe: Boolean
+        get() = enginePreference == EnginePreference.TINYASR_LOCAL || hasAnyCloudKey
+}
 
 data class LiveRuntimeState(
     val connectionState: ConnectionState = ConnectionState.IDLE,

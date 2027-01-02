@@ -1,2 +1,3 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-keep class com.livebilingual.app.tinyasr.TinyAsrNative { *; }

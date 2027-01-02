@@ -17,17 +17,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -37,6 +37,7 @@ import com.livebilingual.app.core.BidiHelper
 import com.livebilingual.app.core.PreferencesStore
 import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.AudioSourceMode
+import com.livebilingual.app.model.EnginePreference
 import com.livebilingual.app.model.SessionMeta
 import com.livebilingual.app.model.SessionRecord
 import com.livebilingual.app.storage.SessionStorage
@@ -47,8 +48,8 @@ import com.livebilingual.app.ui.LiveBilingualTheme
 import com.livebilingual.app.ui.MainScreen
 import com.livebilingual.app.ui.SessionDetailScreen
 import com.livebilingual.app.ui.SettingsScreen
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private sealed interface ScreenRoute {
@@ -158,8 +159,12 @@ class MainActivity : ComponentActivity() {
                     AlertDialog(
                         onDismissRequest = { deletion = null },
                         title = { Text(if (inUse) "Session in progress" else "Delete " + target.label + "?") },
-                        text = { Text(if (inUse) "Stop transcription before deleting this session."
-                            else "This removes the transcript and its summary from this phone.") },
+                        text = {
+                            Text(
+                                if (inUse) "Stop transcription before deleting this session."
+                                else "This removes the transcript and its summary from this phone."
+                            )
+                        },
                         confirmButton = {
                             if (!inUse) TextButton(onClick = {
                                 deletion = null
@@ -184,6 +189,12 @@ class MainActivity : ComponentActivity() {
                             selectedAudioMode = selectedAudioMode,
                             snackbarHostState = snackbarHostState,
                             onSelectAudioMode = { selectedAudioMode = it },
+                            onSelectEngine = { engine ->
+                                scope.launch { prefsStore.setEnginePreference(engine) }
+                            },
+                            onSelectTinyAsrLanguage = { lang ->
+                                scope.launch { prefsStore.setTinyAsrLanguage(lang) }
+                            },
                             onToggleFloatingCaptions = {
                                 if (!prefs.floatingCaptionsEnabled && !Settings.canDrawOverlays(this)) {
                                     TranscriptionRuntime.postMessage("Grant 'Display over other apps' permission for Floating Captions.")
@@ -209,7 +220,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenSettings = { route = ScreenRoute.Settings },
                             onStartListening = {
-                                if (!prefs.hasGeminiKey && !prefs.hasDeepgramKey && !prefs.hasSonioxKey) {
+                                if (!prefs.isReadyToTranscribe) {
                                     showApiKeySheet = true
                                 } else {
                                     beginCaptureFlow(selectedAudioMode)
@@ -336,6 +347,12 @@ class MainActivity : ComponentActivity() {
                             onSetEngine = { eng ->
                                 scope.launch { prefsStore.setEnginePreference(eng) }
                             },
+                            onSetTinyAsrLanguage = { lang ->
+                                scope.launch { prefsStore.setTinyAsrLanguage(lang) }
+                            },
+                            onSetSonioxRegion = { region ->
+                                scope.launch { prefsStore.setSonioxRegion(region) }
+                            },
                             onSetRawVerbatimMode = { enabled ->
                                 scope.launch { prefsStore.setRawVerbatimMode(enabled) }
                             },
@@ -383,16 +400,27 @@ class MainActivity : ComponentActivity() {
                     ApiKeySetupSheet(
                         apiService = apiService,
                         keystoreInvalidated = prefs.keystoreInvalidated,
-                        onSaveKeys = { geminiKey, sonioxKey, deepgramKey ->
+                        sonioxRegion = prefs.sonioxRegion,
+                        onUseOfflineTinyAsr = {
+                            lifecycleScope.launch {
+                                prefsStore.setEnginePreference(EnginePreference.TINYASR_LOCAL)
+                                showApiKeySheet = false
+                                TranscriptionRuntime.postMessage("TinyASR Local selected — ready to transcribe offline.")
+                            }
+                        },
+                        onSaveKeys = { geminiKey, sonioxKey, deepgramKey, detectedSonioxRegion ->
                             lifecycleScope.launch {
                                 if (geminiKey.isNotBlank()) prefsStore.saveGeminiApiKey(geminiKey)
                                 if (sonioxKey.isNotBlank()) prefsStore.saveSonioxApiKey(sonioxKey)
                                 if (deepgramKey.isNotBlank()) prefsStore.saveDeepgramApiKey(deepgramKey)
-                                prefsStore.setEnginePreference(when {
-                                    geminiKey.isNotBlank() -> com.livebilingual.app.model.EnginePreference.GEMINI_PRIMARY
-                                    sonioxKey.isNotBlank() -> com.livebilingual.app.model.EnginePreference.SONIOX_LIVE
-                                    else -> com.livebilingual.app.model.EnginePreference.DEEPGRAM_NOVA3
-                                })
+                                if (detectedSonioxRegion != null) prefsStore.setSonioxRegion(detectedSonioxRegion)
+                                prefsStore.setEnginePreference(
+                                    when {
+                                        geminiKey.isNotBlank() -> EnginePreference.GEMINI_PRIMARY
+                                        sonioxKey.isNotBlank() -> EnginePreference.SONIOX_LIVE
+                                        else -> EnginePreference.DEEPGRAM_NOVA3
+                                    }
+                                )
                                 showApiKeySheet = false
                             }
                         },

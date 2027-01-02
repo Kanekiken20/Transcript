@@ -1,10 +1,11 @@
 package com.livebilingual.app.transcription
 
 import com.livebilingual.app.core.SecretScrubber
-import kotlinx.coroutines.Dispatchers
+import com.livebilingual.app.model.SonioxRegion
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,7 +19,8 @@ import java.util.concurrent.TimeUnit
 
 data class KeyTestResult(
     val ok: Boolean,
-    val message: String
+    val message: String,
+    val detectedSonioxRegion: SonioxRegion? = null
 )
 
 data class SpeakerIdentificationResult(
@@ -104,53 +106,149 @@ class ApiService(
         }
     }
 
-    suspend fun testSonioxKey(apiKey: String): KeyTestResult {
-        val trimmed = apiKey.trim()
+    suspend fun testSonioxKey(
+        apiKey: String,
+        region: SonioxRegion = SonioxRegion.AUTO
+    ): KeyTestResult {
+        val trimmed = WsParsers.normalizeSonioxApiKey(apiKey)
         if (trimmed.isEmpty()) return KeyTestResult(false, "Enter a Soniox API key first.")
-        val result = CompletableDeferred<KeyTestResult>()
+
+        val regionsToTry = if (region == SonioxRegion.AUTO) {
+            region.orderedEndpoints()
+        } else {
+            listOf(region)
+        }
+
+        var lastFailure: KeyTestResult? = null
+        for (candidate in regionsToTry) {
+            val probe = probeSonioxEndpoint(trimmed, candidate, WsParsers.SONIOX_MODEL)
+            if (probe.ok) return probe.result
+            if (probe.retryWithFallbackModel) {
+                val fallback = probeSonioxEndpoint(trimmed, candidate, WsParsers.SONIOX_FALLBACK_MODEL)
+                if (fallback.ok) return fallback.result
+                lastFailure = fallback.result
+            } else {
+                lastFailure = probe.result
+            }
+            // Only probe additional regional endpoints on auth/region rejection.
+            if (!probe.isAuthRejection) break
+        }
+
+        return lastFailure ?: KeyTestResult(false, "Soniox key check failed.")
+    }
+
+    private data class SonioxProbeOutcome(
+        val result: KeyTestResult,
+        val isAuthRejection: Boolean = false,
+        val retryWithFallbackModel: Boolean = false
+    ) {
+        val ok: Boolean get() = result.ok
+    }
+
+    private suspend fun probeSonioxEndpoint(
+        apiKey: String,
+        region: SonioxRegion,
+        model: String
+    ): SonioxProbeOutcome {
+        val url = region.wsUrl ?: SonioxLiveAdapter.SONIOX_WS_URL
+        val outcome = CompletableDeferred<SonioxProbeOutcome>()
+        var opened = false
         val socket = client.newWebSocket(
             Request.Builder()
-                .url(SonioxLiveAdapter.SONIOX_WS_URL)
-                .header("Authorization", "Bearer $trimmed")
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
                 .build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send(WsParsers.buildSonioxConfigJson(trimmed, includeLanguageHints = false))
+                    opened = true
+                    webSocket.send(
+                        WsParsers.buildSonioxConfigJson(
+                            includeLanguageHints = false,
+                            model = model
+                        )
+                    )
                     webSocket.send("")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val frame = WsParsers.parseSonioxFrame(text) ?: return
-                    val keyResult = when (frame.errorCode) {
-                        "401", "403" -> KeyTestResult(false, "Invalid Soniox API key.")
-                        null -> if (frame.finished || frame.tokens.isNotEmpty()) {
-                            KeyTestResult(true, "Soniox Real-Time (stt-rt-v6) key verified.")
-                        } else return
-                        else -> KeyTestResult(
-                            false,
-                            SecretScrubber.scrub(frame.errorMessage ?: "Soniox key check failed.")
-                        )
+                    val probe = when {
+                        frame.errorCode == "401" || frame.errorCode == "403" ||
+                            frame.errorType.equals("unauthenticated", ignoreCase = true) -> {
+                            SonioxProbeOutcome(
+                                result = KeyTestResult(
+                                    false,
+                                    "Invalid Soniox API key for ${region.label} region."
+                                ),
+                                isAuthRejection = true
+                            )
+                        }
+                        frame.errorCode != null -> {
+                            val modelError = frame.errorType.equals("model_not_available", ignoreCase = true)
+                            val detail = SecretScrubber.scrub(
+                                frame.errorMessage ?: "Soniox error (${frame.errorCode})."
+                            )
+                            SonioxProbeOutcome(
+                                result = KeyTestResult(false, "Soniox (${region.label}): $detail"),
+                                retryWithFallbackModel = modelError && model != WsParsers.SONIOX_FALLBACK_MODEL
+                            )
+                        }
+                        frame.finished || frame.tokens.isNotEmpty() -> {
+                            SonioxProbeOutcome(
+                                result = KeyTestResult(
+                                    ok = true,
+                                    message = "Soniox Real-Time ($model · ${region.label}) key verified.",
+                                    detectedSonioxRegion = region
+                                )
+                            )
+                        }
+                        else -> return
                     }
-                    result.complete(keyResult)
+                    outcome.complete(probe)
                     webSocket.close(1000, "Key check complete")
                 }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    result.complete(
-                        when (response?.code) {
-                            401, 403 -> KeyTestResult(false, "Invalid Soniox API key.")
-                            else -> KeyTestResult(
-                                false,
-                                SecretScrubber.scrub(t.message ?: "Soniox key check failed.")
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!outcome.isCompleted && opened && code == 1000) {
+                        outcome.complete(
+                            SonioxProbeOutcome(
+                                result = KeyTestResult(
+                                    ok = true,
+                                    message = "Soniox Real-Time ($model · ${region.label}) key verified.",
+                                    detectedSonioxRegion = region
+                                )
                             )
-                        }
+                        )
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val httpCode = response?.code ?: 0
+                    val detail = runCatching {
+                        WsParsers.parseSonioxHttpError(response?.body?.string())
+                    }.getOrNull()
+                    val authRejected = httpCode == 401 || httpCode == 403
+                    val message = if (authRejected) {
+                        SecretScrubber.scrub(
+                            detail ?: "Invalid Soniox API key for ${region.label} region (HTTP $httpCode)."
+                        )
+                    } else {
+                        SecretScrubber.scrub(
+                            detail ?: t.message ?: "Soniox (${region.label}) key check failed."
+                        )
+                    }
+                    outcome.complete(
+                        SonioxProbeOutcome(
+                            result = KeyTestResult(false, message),
+                            isAuthRejection = authRejected
+                        )
                     )
                 }
             }
         )
         return try {
-            withTimeoutOrNull(6_000L) { result.await() }
-                ?: KeyTestResult(false, "Soniox key check timed out.")
+            withTimeoutOrNull(6_000L) { outcome.await() }
+                ?: SonioxProbeOutcome(KeyTestResult(false, "Soniox (${region.label}) key check timed out."))
         } finally {
             socket.close(1000, "Key check finished")
         }

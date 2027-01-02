@@ -1,0 +1,6 @@
+{
+    global:
+        Java_com_livebilingual_app_tinyasr_TinyAsrNative_*;
+    local:
+        *;
+};

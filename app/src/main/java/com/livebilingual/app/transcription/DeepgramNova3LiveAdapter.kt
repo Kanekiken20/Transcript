@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -40,12 +41,14 @@ class DeepgramNova3LiveAdapter(
         val socketOpen = AtomicBoolean(false)
         val pendingReplay = AtomicBoolean(false)
         val lastAudioSentAt = AtomicLong(System.currentTimeMillis())
+        val closeStreamAckRef = AtomicReference<CompletableDeferred<Unit>?>(null)
         val accumulator = DeepgramSentenceAccumulator()
 
         var lastFinalText: String? = null
         var lastFinalAtMs = 0L
         var consecutiveErrors = 0
-        var stoppedByCollector = false
+        val stoppedByCollector = AtomicBoolean(false)
+        val socketLoopJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
 
         val audioJob = launch(Dispatchers.IO) {
             pcm16kMonoChunks.collect { chunk ->
@@ -57,13 +60,24 @@ class DeepgramNova3LiveAdapter(
                     lastAudioSentAt.set(System.currentTimeMillis())
                 }
             }
-            stoppedByCollector = true
-            accumulator.flushPendingEvent()?.let { trySend(it) }
-            activeSocket.getAndSet(null)?.close(1000, "Capture ended")
+            stoppedByCollector.set(true)
+            val ws = activeSocket.get()
+            if (ws != null && socketOpen.get()) {
+                val ack = CompletableDeferred<Unit>()
+                closeStreamAckRef.set(ack)
+                ws.send("""{"type":"CloseStream"}""")
+                withTimeoutOrNull(1_800L) { ack.await() }
+                accumulator.flushPendingEvent()?.let { trySend(it) }
+                activeSocket.getAndSet(null)?.close(1000, "Capture ended")
+            } else {
+                accumulator.flushPendingEvent()?.let { trySend(it) }
+                activeSocket.getAndSet(null)?.cancel()
+                socketLoopJobRef.get()?.cancel()
+            }
         }
 
         val keepAliveJob = launch(Dispatchers.IO) {
-            while (isActive && !stoppedByCollector) {
+            while (isActive && !stoppedByCollector.get()) {
                 delay(5_000L)
                 val ws = activeSocket.get()
                 if (ws != null && socketOpen.get() && (System.currentTimeMillis() - lastAudioSentAt.get()) >= 4_500L) {
@@ -73,8 +87,9 @@ class DeepgramNova3LiveAdapter(
         }
 
         val socketLoopJob = launch(Dispatchers.IO) {
+            try {
             var attempt = 0
-            while (isActive && !stoppedByCollector) {
+            while (isActive && !stoppedByCollector.get()) {
                 attempt++
                 val isReconnect = attempt > 1
                 trySend(
@@ -146,6 +161,7 @@ class DeepgramNova3LiveAdapter(
                         socketOpen.set(false)
                         accumulator.flushPendingEvent()?.let { trySend(it) }
                         trySend(TranscriptEvent.FlushInterim)
+                        closeStreamAckRef.get()?.complete(Unit)
                         socketClosed.complete(code)
                     }
 
@@ -153,6 +169,7 @@ class DeepgramNova3LiveAdapter(
                         socketOpen.set(false)
                         accumulator.flushPendingEvent()?.let { trySend(it) }
                         trySend(TranscriptEvent.FlushInterim)
+                        closeStreamAckRef.get()?.complete(Unit)
                         consecutiveErrors++
                         val httpCode = response?.code ?: 0
                         val safeMsg = SecretScrubber.scrub(t.message ?: "Deepgram WebSocket error")
@@ -188,7 +205,7 @@ class DeepgramNova3LiveAdapter(
                 activeSocket.compareAndSet(ws, null)
                 socketOpen.set(false)
 
-                if (stoppedByCollector || !isActive || code == 4401) {
+                if (stoppedByCollector.get() || !isActive || code == 4401) {
                     break
                 }
 
@@ -198,10 +215,18 @@ class DeepgramNova3LiveAdapter(
                     else minOf(5_000L, 400L * consecutiveErrors.coerceAtLeast(1))
                 )
             }
+            } finally {
+                if (stoppedByCollector.get()) {
+                    withTimeoutOrNull(2_000L) { audioJob.join() }
+                }
+                keepAliveJob.cancel()
+                close()
+            }
         }
+        socketLoopJobRef.set(socketLoopJob)
 
         awaitClose {
-            stoppedByCollector = true
+            stoppedByCollector.set(true)
             audioJob.cancel()
             keepAliveJob.cancel()
             socketLoopJob.cancel()

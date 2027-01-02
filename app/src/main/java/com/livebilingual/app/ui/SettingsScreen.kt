@@ -1,5 +1,6 @@
 package com.livebilingual.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,6 +33,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -46,14 +49,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.EnginePreference
+import com.livebilingual.app.model.SonioxRegion
 import com.livebilingual.app.model.ThemeMode
+import com.livebilingual.app.model.TinyAsrLanguage
 import com.livebilingual.app.transcription.ApiService
 import com.livebilingual.app.transcription.KeyTestResult
 import kotlinx.coroutines.launch
@@ -68,6 +75,8 @@ fun SettingsScreen(
     onSetTheme: (ThemeMode) -> Unit,
     onSetPreferBuiltInMic: (Boolean) -> Unit,
     onSetEngine: (EnginePreference) -> Unit,
+    onSetTinyAsrLanguage: (TinyAsrLanguage) -> Unit,
+    onSetSonioxRegion: (SonioxRegion) -> Unit,
     onSetRawVerbatimMode: (Boolean) -> Unit,
     onSetGeminiBilingualLock: (Boolean) -> Unit,
     onSetCaptionBgAlpha: (Int) -> Unit,
@@ -126,34 +135,78 @@ fun SettingsScreen(
 
             HorizontalDivider()
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Live Transcription Engine", style = MaterialTheme.typography.titleSmall)
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    EnginePreference.entries.forEachIndexed { idx, engine ->
-                        SegmentedButton(
-                            selected = prefs.enginePreference == engine,
-                            onClick = { onSetEngine(engine) },
-                            shape = SegmentedButtonDefaults.itemShape(idx, EnginePreference.entries.size)
-                        ) {
-                            Text(
-                                when (engine) {
-                                    EnginePreference.GEMINI_PRIMARY -> "Gemini"
-                                    EnginePreference.SONIOX_LIVE -> "Soniox"
-                                    EnginePreference.DEEPGRAM_NOVA3 -> "Deepgram"
-                                },
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
+                val engineRows = listOf(
+                    listOf(EnginePreference.TINYASR_LOCAL, EnginePreference.SONIOX_LIVE),
+                    listOf(EnginePreference.GEMINI_PRIMARY, EnginePreference.DEEPGRAM_NOVA3)
+                )
+                engineRows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        row.forEach { engine ->
+                            val selected = prefs.enginePreference == engine
+                            val badge = when (engine) {
+                                EnginePreference.TINYASR_LOCAL -> "Offline · No key"
+                                EnginePreference.SONIOX_LIVE -> if (prefs.hasSonioxKey) "Key saved · ${prefs.sonioxRegion.label}" else "Needs API key"
+                                EnginePreference.GEMINI_PRIMARY -> if (prefs.hasGeminiKey) "Key saved" else "Needs API key"
+                                EnginePreference.DEEPGRAM_NOVA3 -> if (prefs.hasDeepgramKey) "Key saved" else "Needs API key"
+                            }
+                            SelectableOptionCard(
+                                title = engine.label,
+                                subtitle = badge,
+                                selected = selected,
+                                onClick = { onSetEngine(engine) },
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
                 }
                 Text(
                     text = when (prefs.enginePreference) {
-                        EnginePreference.GEMINI_PRIMARY -> "Gemini Live · Raw Verbatim"
-                        EnginePreference.SONIOX_LIVE -> "Soniox stt-rt-v6 · Pure ASR + Live Diarization"
-                        EnginePreference.DEEPGRAM_NOVA3 -> "Deepgram Nova-3 · Backup + Diarization"
+                        EnginePreference.TINYASR_LOCAL -> "TinyASR v11 + TinyLID · 100% on-device real-time English & Egyptian Arabic"
+                        EnginePreference.GEMINI_PRIMARY -> "Gemini Live · Raw Verbatim cloud streaming"
+                        EnginePreference.SONIOX_LIVE -> "Soniox stt-rt-v6 · Pure ASR + Live Diarization (${prefs.sonioxRegion.label})"
+                        EnginePreference.DEEPGRAM_NOVA3 -> "Deepgram Nova-3 · Multilingual streaming + Diarization"
                     },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("TinyASR On-Device Language", style = MaterialTheme.typography.titleSmall)
+                val langRows = listOf(
+                    listOf(TinyAsrLanguage.AUTO, TinyAsrLanguage.ENGLISH),
+                    listOf(TinyAsrLanguage.ARABIC_EGYPTIAN, TinyAsrLanguage.ARABIC)
+                )
+                langRows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        row.forEach { lang ->
+                            SelectableOptionCard(
+                                title = lang.shortLabel,
+                                subtitle = when (lang) {
+                                    TinyAsrLanguage.AUTO -> "TinyLID auto-switch"
+                                    TinyAsrLanguage.ENGLISH -> "en-US (v11)"
+                                    TinyAsrLanguage.ARABIC_EGYPTIAN -> "ar-EG dialect"
+                                    TinyAsrLanguage.ARABIC -> "MSA / General"
+                                },
+                                selected = prefs.tinyAsrLanguage == lang,
+                                onClick = { onSetTinyAsrLanguage(lang) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Auto uses TinyLID to switch between English and Egyptian Arabic per utterance while running only one active session at a time. Single-language mode uses half the memory.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -292,12 +345,79 @@ fun SettingsScreen(
                 Text("Encrypted API Keys", style = MaterialTheme.typography.titleSmall)
 
                 Text(
-                    text = "Gemini status: ${if (prefs.hasGeminiKey) "Saved (AES-GCM)" else "Not set"} · " +
-                        "Soniox status: ${if (prefs.hasSonioxKey) "Saved (AES-GCM)" else "Not set"} · " +
-                        "Deepgram status: ${if (prefs.hasDeepgramKey) "Saved (AES-GCM)" else "Not set"}",
+                    text = "Gemini: ${if (prefs.hasGeminiKey) "Saved" else "Not set"} · " +
+                        "Soniox: ${if (prefs.hasSonioxKey) "Saved (${prefs.sonioxRegion.label})" else "Not set"} · " +
+                        "Deepgram: ${if (prefs.hasDeepgramKey) "Saved" else "Not set"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                Text("Soniox Project Region", style = MaterialTheme.typography.labelLarge)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SonioxRegion.entries.forEachIndexed { idx, region ->
+                        SegmentedButton(
+                            selected = prefs.sonioxRegion == region,
+                            onClick = { onSetSonioxRegion(region) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, SonioxRegion.entries.size)
+                        ) {
+                            Text(
+                                region.label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Soniox API keys are scoped to their project region (US, EU, JP, or IN). Auto checks all regions automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = sonioxInput,
+                    onValueChange = { sonioxInput = it; sonioxResult = null },
+                    label = { Text("Update Soniox API Key") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                testingSoniox = true
+                                val res = apiService.testSonioxKey(sonioxInput, prefs.sonioxRegion)
+                                sonioxResult = res
+                                if (res.ok && res.detectedSonioxRegion != null && prefs.sonioxRegion == SonioxRegion.AUTO) {
+                                    onSetSonioxRegion(res.detectedSonioxRegion)
+                                }
+                                testingSoniox = false
+                            }
+                        },
+                        enabled = !testingSoniox && sonioxInput.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        if (testingSoniox) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        else Text("Test Key")
+                    }
+                    Button(
+                        onClick = {
+                            onSaveSonioxKey(sonioxInput)
+                            sonioxInput = ""
+                        },
+                        enabled = sonioxInput.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Save Soniox Key") }
+                }
+                sonioxResult?.let { res ->
+                    Text(
+                        text = res.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (res.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
 
                 OutlinedTextField(
                     value = geminiInput,
@@ -395,51 +515,57 @@ fun SettingsScreen(
                     )
                 }
 
-                OutlinedTextField(
-                    value = sonioxInput,
-                    onValueChange = { sonioxInput = it; sonioxResult = null },
-                    label = { Text("Update Soniox API Key") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                testingSoniox = true
-                                sonioxResult = apiService.testSonioxKey(sonioxInput)
-                                testingSoniox = false
-                            }
-                        },
-                        enabled = !testingSoniox && sonioxInput.isNotBlank(),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        if (testingSoniox) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        else Text("Test Key")
-                    }
-                    Button(
-                        onClick = { onSaveSonioxKey(sonioxInput); sonioxInput = "" },
-                        enabled = sonioxInput.isNotBlank(),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) { Text("Save Soniox Key") }
-                }
-                sonioxResult?.let { res ->
-                    Text(
-                        text = res.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (res.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                    )
-                }
-
                 Text(
-                    text = "Free-tier audio may be reviewed by providers to improve services.",
+                    text = "TinyASR Local runs completely offline on your phone. Cloud providers only receive audio when selected or used for failover/summarization.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun SelectableOptionCard(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) colors.primaryContainer else colors.surfaceVariant.copy(alpha = 0.6f),
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) colors.primary else colors.outline.copy(alpha = 0.35f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (selected) colors.onPrimaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

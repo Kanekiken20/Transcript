@@ -29,12 +29,14 @@ data class SonioxParsedFrame(
     val tokens: List<SonioxToken>,
     val finished: Boolean,
     val errorCode: String?,
-    val errorMessage: String?
+    val errorMessage: String?,
+    val errorType: String? = null
 )
 
 object WsParsers {
     const val GEMINI_MODEL_RESOURCE = "models/gemini-transcribe-live-1"
     const val SONIOX_MODEL = "stt-rt-v6"
+    const val SONIOX_FALLBACK_MODEL = "stt-rt-v4"
 
     private const val GEMINI_RAW_INSTRUCTION =
         "You are a strict raw verbatim speech-to-text transcriber for spoken English and Egyptian Arabic (ar-EG). " +
@@ -111,10 +113,17 @@ object WsParsers {
         return events
     }
 
-    fun buildSonioxConfigJson(apiKey: String, includeLanguageHints: Boolean = true): String =
+    /**
+     * Builds the Soniox real-time start config JSON.
+     * Authentication is sent strictly via the `Authorization: Bearer` WebSocket header;
+     * the deprecated `api_key` JSON field is omitted per Soniox's v6 WebSocket spec.
+     */
+    fun buildSonioxConfigJson(
+        includeLanguageHints: Boolean = true,
+        model: String = SONIOX_MODEL
+    ): String =
         JSONObject().apply {
-            put("api_key", apiKey)
-            put("model", SONIOX_MODEL)
+            put("model", model)
             put("audio_format", "pcm_s16le")
             put("sample_rate", 16000)
             put("num_channels", 1)
@@ -125,6 +134,25 @@ object WsParsers {
                 put("enable_endpoint_detection", true)
             }
         }.toString()
+
+    fun normalizeSonioxApiKey(rawKey: String): String =
+        rawKey.trim().removePrefix("Bearer ").removePrefix("bearer ").trim()
+
+    fun parseSonioxHttpError(rawBody: String?): String? {
+        if (rawBody.isNullOrBlank()) return null
+        val json = runCatching { JSONObject(rawBody) }.getOrNull() ?: return null
+        val message = json.optString("message", "")
+            .ifBlank { json.optString("error_message", "") }
+            .trim()
+        val type = json.optString("error_type", "").trim()
+        return when {
+            message.isNotEmpty() && type.isNotEmpty() && !message.contains(type, ignoreCase = true) ->
+                "$message ($type)"
+            message.isNotEmpty() -> message
+            type.isNotEmpty() -> type
+            else -> null
+        }
+    }
 
     fun parseSonioxFrame(rawJson: String): SonioxParsedFrame? {
         val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
@@ -145,8 +173,18 @@ object WsParsers {
             }
         }
         val errorCode = json.opt("error_code")?.takeUnless { it == JSONObject.NULL }?.toString()
-        val errorMessage = json.optString("error_message", "").takeIf(String::isNotBlank)
-        return SonioxParsedFrame(tokens, json.optBoolean("finished", false), errorCode, errorMessage)
+            ?: json.opt("status_code")?.takeUnless { it == JSONObject.NULL }?.toString()
+        val errorMessage = json.optString("error_message", "")
+            .ifBlank { json.optString("message", "") }
+            .takeIf(String::isNotBlank)
+        val errorType = json.optString("error_type", "").takeIf(String::isNotBlank)
+        return SonioxParsedFrame(
+            tokens = tokens,
+            finished = json.optBoolean("finished", false),
+            errorCode = errorCode,
+            errorMessage = errorMessage,
+            errorType = errorType
+        )
     }
 
     fun parseDeepgramFrame(rawJson: String): DeepgramParsedFrame? {
@@ -256,13 +294,26 @@ class SonioxTokenAccumulator {
                 flushCommitted(events)
             }
         }
-        val visible = BidiHelper.normalizeTranscriptText(committedText.toString() + provisionalText)
-        if (visible.isNotEmpty()) events.add(TranscriptEvent.Partial(visible, activeSpeakerId))
-        if (frame.finished) flushCommitted(events)
+        if (frame.finished) {
+            if (provisionalText.isNotBlank()) {
+                committedText.append(provisionalText)
+                provisionalText = ""
+            }
+            flushCommitted(events)
+        } else {
+            val visible = BidiHelper.normalizeTranscriptText(committedText.toString() + provisionalText)
+            if (visible.isNotEmpty()) events.add(TranscriptEvent.Partial(visible, activeSpeakerId))
+        }
         return events
     }
 
-    fun flush(): List<TranscriptEvent> = buildList { flushCommitted(this) }
+    fun flush(): List<TranscriptEvent> = buildList {
+        if (provisionalText.isNotBlank()) {
+            committedText.append(provisionalText)
+            provisionalText = ""
+        }
+        flushCommitted(this)
+    }
 
     private fun flushCommitted(events: MutableList<TranscriptEvent>) {
         val text = BidiHelper.normalizeTranscriptText(committedText.toString())

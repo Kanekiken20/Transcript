@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -41,11 +42,13 @@ class GeminiTranscribeLiveAdapter(
         val plannedRotation = AtomicBoolean(false)
         val pendingReplay = AtomicBoolean(false)
         val resumptionHandle = AtomicReference<String?>(null)
+        val finishTurnAckRef = AtomicReference<CompletableDeferred<Unit>?>(null)
 
         var lastFinalText: String? = null
         var lastFinalAtMs = 0L
         var consecutiveErrors = 0
-        var stoppedByCollector = false
+        val stoppedByCollector = AtomicBoolean(false)
+        val socketLoopJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
 
         val audioJob = launch(Dispatchers.IO) {
             pcm16kMonoChunks.collect { chunk ->
@@ -56,13 +59,24 @@ class GeminiTranscribeLiveAdapter(
                     sendAudioFrame(ws, chunk)
                 }
             }
-            stoppedByCollector = true
-            activeSocket.getAndSet(null)?.close(1000, "Capture ended")
+            stoppedByCollector.set(true)
+            val ws = activeSocket.get()
+            if (ws != null && setupReady.get()) {
+                val ack = CompletableDeferred<Unit>()
+                finishTurnAckRef.set(ack)
+                ws.send("""{"realtimeInput":{"audioStreamEnd":true}}""")
+                withTimeoutOrNull(1_200L) { ack.await() }
+                activeSocket.getAndSet(null)?.close(1000, "Capture ended")
+            } else {
+                activeSocket.getAndSet(null)?.cancel()
+                socketLoopJobRef.get()?.cancel()
+            }
         }
 
         val socketLoopJob = launch(Dispatchers.IO) {
+            try {
             var attempt = 0
-            while (isActive && !stoppedByCollector) {
+            while (isActive && !stoppedByCollector.get()) {
                 attempt++
                 val isReconnect = attempt > 1
                 trySend(
@@ -138,6 +152,7 @@ class GeminiTranscribeLiveAdapter(
 
                                 is GeminiServerFrame.TurnBoundary -> {
                                     trySend(TranscriptEvent.FlushInterim)
+                                    finishTurnAckRef.get()?.complete(Unit)
                                 }
 
                                 is GeminiServerFrame.SessionResumption -> {
@@ -172,6 +187,7 @@ class GeminiTranscribeLiveAdapter(
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         setupReady.set(false)
                         trySend(TranscriptEvent.FlushInterim)
+                        finishTurnAckRef.get()?.complete(Unit)
                         if (code == 1007 || code == 1008 || code == 1009) {
                             // Server closed due to non-speech/singing/policy/payload frame:
                             // do NOT replay the same audio buffer or stale resumption handle.
@@ -237,7 +253,7 @@ class GeminiTranscribeLiveAdapter(
                 activeSocket.compareAndSet(ws, null)
                 setupReady.set(false)
 
-                if (stoppedByCollector || !isActive || closeCode == 4401 || closeCode == 4429) {
+                if (stoppedByCollector.get() || !isActive || closeCode == 4401 || closeCode == 4429) {
                     break
                 }
 
@@ -267,10 +283,17 @@ class GeminiTranscribeLiveAdapter(
                     delay(backoffMs)
                 }
             }
+            } finally {
+                if (stoppedByCollector.get()) {
+                    withTimeoutOrNull(1_500L) { audioJob.join() }
+                }
+                close()
+            }
         }
+        socketLoopJobRef.set(socketLoopJob)
 
         awaitClose {
-            stoppedByCollector = true
+            stoppedByCollector.set(true)
             audioJob.cancel()
             socketLoopJob.cancel()
             activeSocket.getAndSet(null)?.close(1000, "Stopped")

@@ -69,7 +69,9 @@ import com.livebilingual.app.core.BidiHelper
 import com.livebilingual.app.model.AppPreferences
 import com.livebilingual.app.model.AudioSourceMode
 import com.livebilingual.app.model.ConnectionState
+import com.livebilingual.app.model.EnginePreference
 import com.livebilingual.app.model.LiveRuntimeState
+import com.livebilingual.app.model.TinyAsrLanguage
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -81,6 +83,8 @@ fun MainScreen(
     selectedAudioMode: AudioSourceMode,
     snackbarHostState: SnackbarHostState,
     onSelectAudioMode: (AudioSourceMode) -> Unit,
+    onSelectEngine: (EnginePreference) -> Unit = {},
+    onSelectTinyAsrLanguage: (TinyAsrLanguage) -> Unit = {},
     onToggleFloatingCaptions: () -> Unit,
     onUnlockClickThrough: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -93,6 +97,7 @@ fun MainScreen(
     val isActive = runtime.connectionState == ConnectionState.LISTENING ||
         runtime.connectionState == ConnectionState.CONNECTING ||
         runtime.connectionState == ConnectionState.RECONNECTING
+    val isFinishing = isActive && runtime.statusMessage.startsWith("Finishing")
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -117,7 +122,8 @@ fun MainScreen(
 
     var preview by rememberSaveable { mutableStateOf(false) }
     var large by rememberSaveable { mutableStateOf(false) }
-    val ready = prefs.hasGeminiKey || prefs.hasDeepgramKey || prefs.hasSonioxKey
+    val ready = prefs.isReadyToTranscribe
+    val isOfflineEngine = prefs.enginePreference == EnginePreference.TINYASR_LOCAL
     val mode = if (isActive) runtime.audioMode else selectedAudioMode
     val colors = MaterialTheme.colorScheme
     val lime = Color(0xFFC0F881)
@@ -163,7 +169,7 @@ fun MainScreen(
                         !empty -> onNewSession()
                         else -> onStartListening()
                     }
-                }, modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp), shape = RoundedCornerShape(20.dp),
+                }, enabled = !isFinishing, modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp), shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isActive) colors.error else lime,
                         contentColor = if (isActive) colors.onError else ink
@@ -172,6 +178,7 @@ fun MainScreen(
                         RoundedCornerShape(if (isActive) 3.dp else 10.dp)))
                     Spacer(Modifier.width(12.dp))
                     Text(when {
+                        isFinishing -> "Finishing…"
                         isActive -> "Stop transcription"
                         !empty -> "New session"
                         !ready -> "Set up transcription"
@@ -207,11 +214,25 @@ fun MainScreen(
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Text("STUDIO", color = lime, letterSpacing = 2.sp, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.weight(1f))
-                                Text(if (ready) prefs.enginePreference.label else "Setup needed", color = Color.White, fontSize = 13.sp)
+                                Text(
+                                    when {
+                                        isOfflineEngine -> "TinyASR · Offline"
+                                        ready -> prefs.enginePreference.label
+                                        else -> "Setup needed"
+                                    },
+                                    color = if (isOfflineEngine) lime else Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isOfflineEngine) FontWeight.SemiBold else FontWeight.Normal
+                                )
                             }
                             Text("Live transcript", fontSize = 32.sp, letterSpacing = (-1).sp,
                                 fontWeight = FontWeight.SemiBold, color = Color.White)
-                            Text("English   /   عربي مصري", color = Color(0xFFD6E9DE), fontSize = 17.sp)
+                            Text(
+                                if (isOfflineEngine) "Offline  ·  ${prefs.tinyAsrLanguage.label}"
+                                else "English   /   عربي مصري",
+                                color = Color(0xFFD6E9DE),
+                                fontSize = 17.sp
+                            )
                             Waveform(lime, mode)
                         }
                         Text("Audio source", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
@@ -229,11 +250,85 @@ fun MainScreen(
                                 }
                             }
                         }
-                        Text(if (mode == AudioSourceMode.MIC) "Pick up voices around you. Audio streams to your configured providers."
-                            else "Capture sound from apps that allow sharing. Audio streams to your configured providers.",
-                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(18.dp)).padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val quickEngines = listOf(
+                                EnginePreference.TINYASR_LOCAL to "TinyASR Offline",
+                                EnginePreference.SONIOX_LIVE to "Soniox",
+                                EnginePreference.GEMINI_PRIMARY to "Gemini",
+                                EnginePreference.DEEPGRAM_NOVA3 to "Deepgram"
+                            )
+                            quickEngines.forEach { (eng, title) ->
+                                val selected = prefs.enginePreference == eng
+                                Box(
+                                    Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                                        .background(if (selected) colors.onBackground else Color.Transparent)
+                                        .selectable(selected, role = Role.RadioButton) { onSelectEngine(eng) }
+                                        .heightIn(min = 42.dp)
+                                        .padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (eng == EnginePreference.TINYASR_LOCAL) "TinyASR" else title,
+                                        color = if (selected) colors.background else colors.onSurfaceVariant,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        if (isOfflineEngine) {
+                            Row(
+                                Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(16.dp)).padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                TinyAsrLanguage.entries.forEach { lang ->
+                                    val selected = prefs.tinyAsrLanguage == lang
+                                    Box(
+                                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+                                            .background(if (selected) colors.primary else Color.Transparent)
+                                            .selectable(selected, role = Role.RadioButton) { onSelectTinyAsrLanguage(lang) }
+                                            .heightIn(min = 38.dp)
+                                            .padding(horizontal = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = lang.shortLabel,
+                                            color = if (selected) colors.onPrimary else colors.onSurfaceVariant,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (!prefs.isSelectedEngineConfigured && ready) {
+                            Text(
+                                "${prefs.enginePreference.label} key is not saved yet — backup engine will be used, or add its key in Settings.",
+                                color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Text(
+                            when {
+                                isOfflineEngine && mode == AudioSourceMode.MIC ->
+                                    "Pick up voices around you. Runs 100% on-device with TinyASR — no audio leaves your phone."
+                                isOfflineEngine ->
+                                    "Capture sound from apps that allow sharing. Runs 100% on-device with TinyASR — no audio leaves your phone."
+                                mode == AudioSourceMode.MIC ->
+                                    "Pick up voices around you. Audio streams to your configured providers."
+                                else ->
+                                    "Capture sound from apps that allow sharing. Audio streams to your configured providers."
+                            },
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium
+                        )
                         if (runtime.connectionState == ConnectionState.ERROR) Text(runtime.statusMessage, color = colors.error)
-                        if (!ready) Text("Connect one provider with an API key to start.", fontWeight = FontWeight.Medium)
+                        if (!ready) Text("Connect a provider key, or switch to TinyASR above for offline captions.", fontWeight = FontWeight.Medium)
                         TextButton(onClick = { preview = !preview }) { Text(if (demo) "Close preview" else "Preview bilingual captions") }
                     } else {
                         Text("Listening for speech…", style = caption)

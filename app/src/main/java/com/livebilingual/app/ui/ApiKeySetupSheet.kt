@@ -16,6 +16,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -32,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.livebilingual.app.model.SonioxRegion
 import com.livebilingual.app.transcription.ApiService
 import com.livebilingual.app.transcription.KeyTestResult
 import kotlinx.coroutines.launch
@@ -41,7 +44,9 @@ import kotlinx.coroutines.launch
 fun ApiKeySetupSheet(
     apiService: ApiService,
     keystoreInvalidated: Boolean,
-    onSaveKeys: (geminiKey: String, sonioxKey: String, deepgramKey: String) -> Unit,
+    sonioxRegion: SonioxRegion = SonioxRegion.AUTO,
+    onUseOfflineTinyAsr: () -> Unit = {},
+    onSaveKeys: (geminiKey: String, sonioxKey: String, deepgramKey: String, detectedSonioxRegion: SonioxRegion?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -72,22 +77,33 @@ fun ApiKeySetupSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Connect a provider",
+                text = "Set up transcription",
                 style = MaterialTheme.typography.titleLarge
             )
             if (keystoreInvalidated) {
                 Text(
-                    text = "Your device security key changed. Re-enter your API key to re-encrypt it securely.",
+                    text = "Your device security key changed. Re-enter your API key to re-encrypt it securely, or use TinyASR offline.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
             } else {
                 Text(
-                    text = "Add one API key. Your phone encrypts it locally. If you add more, another provider can take over if the connection fails.",
+                    text = "Start offline right away with bundled TinyASR v11, or connect a cloud provider key for cloud streaming and AI summaries.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            FilledTonalButton(
+                onClick = onUseOfflineTinyAsr,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+            ) {
+                Text("Use TinyASR Offline (No API Key Needed)")
+            }
+
+            HorizontalDivider()
 
             OutlinedTextField(
                 value = geminiKey,
@@ -139,7 +155,7 @@ fun ApiKeySetupSheet(
                     sonioxKey = it
                     sonioxResult = null
                 },
-                label = { Text("Soniox API Key (Optional — Real-Time ASR)") },
+                label = { Text("Soniox API Key (Auto-detects US / EU / JP / IN)") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
@@ -154,7 +170,7 @@ fun ApiKeySetupSheet(
                     onClick = {
                         scope.launch {
                             testingSoniox = true
-                            sonioxResult = apiService.testSonioxKey(sonioxKey)
+                            sonioxResult = apiService.testSonioxKey(sonioxKey, sonioxRegion)
                             testingSoniox = false
                         }
                     },
@@ -216,7 +232,7 @@ fun ApiKeySetupSheet(
             }
 
             Text(
-                text = "Free-tier audio may be reviewed by providers to improve services.",
+                text = "Cloud free-tier audio may be reviewed by providers. TinyASR Local keeps audio strictly on-device.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -224,13 +240,20 @@ fun ApiKeySetupSheet(
             Spacer(modifier = Modifier.height(4.dp))
 
             Button(
-                onClick = { onSaveKeys(geminiKey, sonioxKey, deepgramKey) },
+                onClick = {
+                    onSaveKeys(
+                        geminiKey,
+                        sonioxKey,
+                        deepgramKey,
+                        sonioxResult?.detectedSonioxRegion
+                    )
+                },
                 enabled = geminiKey.isNotBlank() || sonioxKey.isNotBlank() || deepgramKey.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp)
             ) {
-                Text("Save and return")
+                Text("Save cloud keys")
             }
         }
     }
